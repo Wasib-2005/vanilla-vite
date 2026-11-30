@@ -117,12 +117,14 @@ export function execCommand(command, args, options = {}) {
       });
     }
     child.once("error", reject);
-    child.once("close", (code) => {
+    child.once("close", (code, signal) => {
       if (code === 0) {
         resolve({ stdout: stdoutOutput, stderr: stderrOutput });
       } else {
-        const error = new Error(`${command} ${args.join(" ")} exited with code ${code}`);
+        const statusDesc = signal ? `signal ${signal}` : `code ${code}`;
+        const error = new Error(`${command} ${args.join(" ")} exited with ${statusDesc}`);
         error.code = code;
+        error.signal = signal;
         error.stdout = stdoutOutput;
         error.stderr = stderrOutput;
         reject(error);
@@ -131,17 +133,80 @@ export function execCommand(command, args, options = {}) {
   });
 }
 
-export async function checkNpmAuth(registryUrl) {
-  if (process.env.MOCK_NPM_AUTH === "1") return true;
-  if (process.env.MOCK_NPM_AUTH === "0") return false;
+function isTruthyCI(value) {
+  if (!value) return false;
+  const normalized = String(value).trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false";
+}
+
+export function resolveAuthCli(env = process.env) {
+  const npmCheck = spawn.sync("npm", ["--version"], { stdio: "ignore", env });
+  if (npmCheck.status === 0) return "npm";
+  const pnpmCheck = spawn.sync("pnpm", ["--version"], { stdio: "ignore", env });
+  if (pnpmCheck.status === 0) return "pnpm";
+  return "npm";
+}
+
+export async function checkNpmAuth(registryUrl, env = process.env) {
+  if (env.MOCK_NPM_AUTH === "1") return true;
+  if (env.MOCK_NPM_AUTH === "0") return false;
+  const cli = resolveAuthCli(env);
   try {
     const args = ["whoami"];
     if (registryUrl) args.push(`--registry=${registryUrl}`);
-    const result = await execCommand("npm", args, { timeout: 10_000 });
+    const result = await execCommand(cli, args, { timeout: 10_000, env });
     return Boolean(result.stdout?.trim());
   } catch {
     return false;
   }
+}
+
+export async function runNpmLogin(registryUrl, env = process.env) {
+  const cli = resolveAuthCli(env);
+  const args = ["login"];
+  if (registryUrl) args.push(`--registry=${registryUrl}`);
+  if (stdin.isTTY) {
+    stdin.pause();
+  }
+  await execCommand(cli, args, { stdio: "inherit", env });
+  return cli;
+}
+
+export async function ensureNpmAuth(registryUrl, options = {}) {
+  const {
+    checkAuth = checkNpmAuth,
+    runLogin = runNpmLogin,
+    resolveCli = resolveAuthCli,
+    env = process.env,
+    interactive = Boolean(stdin.isTTY) && !isTruthyCI(env.CI),
+  } = options;
+
+  if (await checkAuth(registryUrl, env)) {
+    return { authenticated: true, loggedInNow: false };
+  }
+
+  if (env.MOCK_NPM_AUTH === "0") {
+    return { authenticated: false, reason: "mocked-unauthenticated" };
+  }
+
+  if (!interactive) {
+    return { authenticated: false, reason: "non-interactive" };
+  }
+
+  const cli = resolveCli(env);
+  console.log(`\nNot authenticated with the npm registry (${registryUrl}). Launching \`${cli} login\`...\n`);
+  try {
+    await runLogin(registryUrl, env);
+  } catch (error) {
+    return { authenticated: false, reason: "login-failed", error };
+  }
+
+  if (!(await checkAuth(registryUrl, env))) {
+    return { authenticated: false, reason: "still-unauthenticated" };
+  }
+
+  console.log("\nAuthenticated with the npm registry.");
+  return { authenticated: true, loggedInNow: true };
 }
 
 export async function runValidationChecks() {
@@ -446,12 +511,25 @@ export async function main(cliArgs = process.argv.slice(2), projectRoot = proces
   }
 
   if (!dryRun) {
-    const isAuthed = await checkNpmAuth(registry);
-    if (!isAuthed) {
-      console.error(
-        "\nError: Not authenticated with the npm registry.\n" +
-          "Please run `npm login` or configure an auth token before publishing.",
-      );
+    const cli = resolveAuthCli();
+    const authResult = await ensureNpmAuth(registry);
+    if (!authResult.authenticated) {
+      if (authResult.reason === "login-failed") {
+        console.error(
+          `\nError: ${cli} login did not complete (${authResult.error?.message || "cancelled"}).\n` +
+            `Please run \`${cli} login\` or configure an auth token before publishing.`,
+        );
+      } else if (authResult.reason === "still-unauthenticated") {
+        console.error(
+          "\nError: Not authenticated with the npm registry after login.\n" +
+            `Please run \`${cli} login\` or configure an auth token before publishing.`,
+        );
+      } else {
+        console.error(
+          "\nError: Not authenticated with the npm registry.\n" +
+            `Please run \`${cli} login\` or configure an auth token before publishing.`,
+        );
+      }
       process.exit(1);
     }
   }

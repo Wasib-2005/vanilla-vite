@@ -347,7 +347,7 @@ Before publishing, the version manager automatically performs the following safe
 3. **SemVer validation**: Enforces strict semantic versioning (e.g. `1.0.5`, `1.1.0-beta.1`). Invalid versions such as `1.0` or `hello` are rejected.
 4. **Duplicate publication prevention**: Checks the npm registry to verify the target version has not already been published.
 5. **Downgrade prevention**: Rejects versions lower than the latest published npm version (override available with `--allow-downgrade`).
-6. **Authentication check**: Verifies active npm registry credentials before running build and publish steps.
+6. **Authentication check & login**: Verifies active npm registry credentials before running build and publish steps, launching interactive `npm login` (with `pnpm login` fallback) when run in a terminal and unauthenticated, or failing cleanly in non-interactive / CI environments.
 7. **Pre-publish test verification**: Automatically executes `pnpm test:smoke -- --quick` to guarantee all critical smoke tests pass before publishing.
 8. **Prerelease tag routing**: Prerelease versions (such as `1.1.0-beta.1`, `1.1.0-rc.1`) are published with their corresponding distribution tag (`beta`, `rc`, etc.) rather than `latest`. Stable versions publish under `latest`.
 9. **Changelog verification**: Checks `CHANGELOG.md` for an entry corresponding to the target version. If an entry already exists, publishing continues automatically. If no entry exists, the CLI prompts for what to add to the changelog (or accepts `--changelog="<entry>"`).

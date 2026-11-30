@@ -44,7 +44,7 @@
 - Fixed layout parity between Tailwind and plain CSS React Router templates (`Home` / `Login` active nav contrast, route card heading weight and code sizing, `.eyebrow` spacing, base typography, header wrapping, auth spacing, and mobile breakpoints).
 - Fixed `dev.mjs` terminal layout rendering (`stacked` live updates bounded to terminal rows, skipping `side-by-side` below 80 columns, tab/CR/OSC/CSI line clipping, equal-width stacked banners, and terminal `resize` handling) and reduced I/O overhead with periodic log buffer compaction, cached IPv6 detection, and batched `.env` updates.
 - Parallelized `check-project.mjs` phases and lint/typecheck commands, added support for hoisted `npm` workspace dependencies, scoped `tsc` execution per workspace, and corrected `npm run dev` guidance.
-- Hardened cross-OS and single-package-manager support across CLI scaffolding, workspace scripts, and `version-manager.mjs` (`npm`-only/`pnpm`-only PATH and workspace fallback detection, macOS `lsof` kill hints, Windows process-tree signal cleanup, guarded `setRawMode`, Express `headersSent` guards, and non-TTY `create-vite` handling).
+- Hardened cross-OS and single-package-manager support across CLI scaffolding, workspace scripts, and `version-manager.mjs` (`npm`-only/`pnpm`-only PATH and workspace fallback detection, macOS `lsof` kill hints, Windows process-tree signal cleanup, guarded `setRawMode`, Express `headersSent` guards, interactive `npm login` / `pnpm login` fallback during `vpublish`, and non-TTY `create-vite` handling).
 
 ## 1.2.4 - 2026-11-20
 

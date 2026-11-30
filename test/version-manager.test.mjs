@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -13,6 +13,9 @@ import {
   fetchRegistryPackage,
   hasChangelogEntry,
   updatePackageVersion,
+  checkNpmAuth,
+  runNpmLogin,
+  ensureNpmAuth,
 } from "../scripts/version-manager.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -561,6 +564,186 @@ try {
     assert.equal(result.code, 0, "--yes after empty --changelog must still auto-confirm without hanging");
     assert.ok(result.output.includes("Successfully published"), "Dry-run publish should complete cleanly");
     console.log("  Passed: --changelog does not swallow subsequent CLI flags.");
+  }
+
+  // Test 21: ensureNpmAuth interactive login and non-interactive guards
+  {
+    console.log("Test: ensureNpmAuth handles interactive login and non-interactive failure cleanly");
+
+    let loginCalls = 0;
+    const alreadyAuthed = await ensureNpmAuth("https://registry.npmjs.org", {
+      interactive: true,
+      checkAuth: async () => true,
+      runLogin: async () => {
+        loginCalls += 1;
+      },
+    });
+    assert.deepEqual(alreadyAuthed, { authenticated: true, loggedInNow: false });
+    assert.equal(loginCalls, 0, "Should not run login when already authenticated");
+
+    const nonInteractive = await ensureNpmAuth("https://registry.npmjs.org", {
+      interactive: false,
+      checkAuth: async () => false,
+      runLogin: async () => {
+        loginCalls += 1;
+      },
+    });
+    assert.deepEqual(nonInteractive, { authenticated: false, reason: "non-interactive" });
+    assert.equal(loginCalls, 0, "Should not run login in non-interactive sessions");
+
+    const mockedDenied = await ensureNpmAuth("https://registry.npmjs.org", {
+      interactive: true,
+      env: { ...process.env, MOCK_NPM_AUTH: "0" },
+      checkAuth: async () => false,
+      runLogin: async () => {
+        loginCalls += 1;
+      },
+    });
+    assert.deepEqual(mockedDenied, { authenticated: false, reason: "mocked-unauthenticated" });
+    assert.equal(loginCalls, 0, "MOCK_NPM_AUTH=0 must skip interactive login");
+
+    let authedState = false;
+    const interactiveLoginOk = await ensureNpmAuth("https://registry.npmjs.org", {
+      interactive: true,
+      env: { ...process.env, MOCK_NPM_AUTH: undefined },
+      checkAuth: async () => authedState,
+      runLogin: async () => {
+        loginCalls += 1;
+        authedState = true;
+      },
+    });
+    assert.deepEqual(interactiveLoginOk, { authenticated: true, loggedInNow: true });
+    assert.equal(loginCalls, 1, "Interactive login should run once and verify auth afterwards");
+
+    const interactiveLoginFailed = await ensureNpmAuth("https://registry.npmjs.org", {
+      interactive: true,
+      env: { ...process.env, MOCK_NPM_AUTH: undefined },
+      checkAuth: async () => false,
+      runLogin: async () => {
+        throw new Error("cancelled");
+      },
+    });
+    assert.equal(interactiveLoginFailed.authenticated, false);
+    assert.equal(interactiveLoginFailed.reason, "login-failed");
+
+    const interactiveStillUnauthed = await ensureNpmAuth("https://registry.npmjs.org", {
+      interactive: true,
+      env: { ...process.env, MOCK_NPM_AUTH: undefined },
+      checkAuth: async () => false,
+      runLogin: async () => {},
+    });
+    assert.deepEqual(interactiveStillUnauthed, {
+      authenticated: false,
+      reason: "still-unauthenticated",
+    });
+
+    console.log("  Passed: ensureNpmAuth interactive login and guard behaviors verified.");
+  }
+
+  // Test 22: Stubbed CLI auth flow for npm and pnpm-only PATH
+  {
+    console.log("Test: checkNpmAuth, runNpmLogin, and pnpm fallback execute real CLI commands cleanly");
+    const stubDir = await mkdtemp(join(tmpdir(), "vpublish-auth-stub-"));
+    try {
+      const writeCliStub = async (dir, name, scriptBody) => {
+        const cjsPath = join(dir, `${name}-stub.cjs`);
+        await writeFile(cjsPath, scriptBody);
+        if (process.platform === "win32") {
+          await writeFile(join(dir, `${name}.cmd`), `@"${process.execPath}" "${cjsPath}" %*\r\n`);
+        } else {
+          const binPath = join(dir, name);
+          await writeFile(binPath, `#!${process.execPath}\n${scriptBody}`);
+          await chmod(binPath, 0o755);
+        }
+      };
+
+      const makeStubScript = (stateFile, cliLabel) => `
+const { existsSync, writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  console.log("1.0.0");
+  process.exit(0);
+}
+if (args[0] === "whoami") {
+  if (!existsSync(${JSON.stringify(stateFile)})) {
+    process.exit(1);
+  }
+  console.log("${cliLabel}-user");
+  process.exit(0);
+}
+if (args[0] === "login") {
+  writeFileSync(${JSON.stringify(stateFile)}, args.join(" "));
+  process.exit(0);
+}
+process.exit(1);
+`;
+
+      // npm-present stub
+      const npmBinDir = join(stubDir, "npm-bin");
+      const npmStateFile = join(stubDir, "npm-logged-in.txt");
+      await mkdir(npmBinDir, { recursive: true });
+      await writeCliStub(npmBinDir, "npm", makeStubScript(npmStateFile, "npm"));
+
+      const baseWinPath = process.platform === "win32" ? `${process.env.SystemRoot || "C:\\Windows"}\\System32` : "";
+      const npmEnv = {
+        ...process.env,
+        MOCK_NPM_AUTH: undefined,
+        CI: undefined,
+        PATH: baseWinPath ? `${npmBinDir};${baseWinPath}` : npmBinDir,
+      };
+      assert.equal(await checkNpmAuth("https://registry.npmjs.org", npmEnv), false);
+      const npmFlow = await ensureNpmAuth("https://registry.npmjs.org", {
+        interactive: true,
+        env: npmEnv,
+      });
+      assert.deepEqual(npmFlow, { authenticated: true, loggedInNow: true });
+      assert.ok(
+        (await readFile(npmStateFile, "utf8")).includes("--registry=https://registry.npmjs.org"),
+        "npm login should forward target registry",
+      );
+      assert.equal(await checkNpmAuth("https://registry.npmjs.org", npmEnv), true);
+
+      // pnpm-only fallback stub (npm absent from PATH)
+      const pnpmBinDir = join(stubDir, "pnpm-bin");
+      const pnpmStateFile = join(stubDir, "pnpm-logged-in.txt");
+      await mkdir(pnpmBinDir, { recursive: true });
+      await writeCliStub(pnpmBinDir, "pnpm", makeStubScript(pnpmStateFile, "pnpm"));
+
+      const pnpmEnv = {
+        ...process.env,
+        MOCK_NPM_AUTH: undefined,
+        CI: undefined,
+        PATH: baseWinPath ? `${pnpmBinDir};${baseWinPath}` : pnpmBinDir,
+      };
+      assert.equal(await checkNpmAuth("https://registry.npmjs.org", pnpmEnv), false);
+      const usedCli = await runNpmLogin("https://registry.npmjs.org", pnpmEnv);
+      assert.equal(usedCli, "pnpm", "runNpmLogin should fall back to pnpm when npm is unavailable");
+      assert.equal(await checkNpmAuth("https://registry.npmjs.org", pnpmEnv), true);
+      console.log("  Passed: Stubbed npm and pnpm login/whoami CLI flow works cross-platform.");
+    } finally {
+      await rm(stubDir, { recursive: true, force: true });
+    }
+  }
+
+  await resetFixture();
+  // Test 23: Non-interactive CLI process aborts cleanly when unauthenticated
+  {
+    console.log("Test: Non-interactive CLI aborts cleanly when unauthenticated");
+    const result = await runCLI(["1.2.2"], {
+      input: "y\n",
+      env: {
+        ...process.env,
+        npm_config_registry: mockRegistryUrl,
+        MOCK_NPM_AUTH: "0",
+        SKIP_TESTS: "1",
+      },
+    });
+    assert.equal(result.code, 1, "Unauthenticated non-interactive publish must exit with 1");
+    assert.ok(
+      result.output.includes("Not authenticated with the npm registry"),
+      `Output should report auth failure, got:\n${result.output}`,
+    );
+    console.log("  Passed: Non-interactive CLI fails cleanly without hanging.");
   }
 } finally {
   await new Promise((resolve) => mockRegistryServer.close(resolve));
