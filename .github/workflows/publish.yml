@@ -25,6 +25,7 @@ jobs:
       - run: node -e "const version = require('./package.json').version; const tag = process.env.RELEASE_TAG; if (tag !== version && tag !== \`v\${version}\`) { throw new Error(\`Release tag \${tag} does not match package version \${version}\`); }"
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+      - run: pnpm test:unit
       - run: pnpm test:smoke -- --quick
       - name: Check if version already exists on npm
         id: check-published

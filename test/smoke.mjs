@@ -1,4 +1,5 @@
 import {
+  appendFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -106,9 +107,8 @@ async function verifyDevRunner(projectRoot, packageManager) {
   const [port, clientPort] = await findFreePorts(2);
   const projectName = JSON.parse(await readFile(join(projectRoot, "package.json"), "utf8")).name;
   const clientRoot = join(projectRoot, `${projectName}-client`);
-  const clientEnvPath = join(clientRoot, ".env.local");
-  const serverEnvPath = join(projectRoot, `${projectName}-server`, ".env");
-  const serverEnvExamplePath = join(projectRoot, `${projectName}-server`, ".env.example");
+  const rootEnvPath = join(projectRoot, ".env");
+  const rootEnvExamplePath = join(projectRoot, ".env.example");
   const viteConfig = (await readdir(clientRoot)).find((file) =>
     /^vite\.config\.(?:[cm]?[jt]s)$/.test(file),
   );
@@ -116,20 +116,26 @@ async function verifyDevRunner(projectRoot, packageManager) {
   const viteConfigPath = join(clientRoot, viteConfig);
   const config = await readFile(viteConfigPath, "utf8");
   const testConfig = config.replace(
-    /strictPort:\s*true\b,?/,
-    `strictPort: true, port: ${clientPort}`,
+    /\bstrictPort:\s*true\b/,
+    `port: ${clientPort}, strictPort: true`,
   );
   assert(testConfig !== config, "Could not set a free Vite port for the dev runner smoke test.");
   await writeFile(viteConfigPath, testConfig);
-  const serverEnvExample = (await readFile(serverEnvExamplePath, "utf8"))
-    .replace(/^PORT=\d+$/m, `PORT=${port}`);
-  await writeFile(serverEnvExamplePath, serverEnvExample);
-  const clientEnvExample = (await readFile(join(clientRoot, ".env.example"), "utf8"))
+  if (viteConfig.endsWith(".js") || viteConfig.endsWith(".mjs")) {
+    const syntaxCheck = await run(process.execPath, ["--check", viteConfigPath], clientRoot);
+    assert(
+      syntaxCheck.code === 0,
+      `Patched Vite config is invalid JavaScript.\n${syntaxCheck.output}`,
+    );
+  }
+  const rootEnvExample = (await readFile(rootEnvExamplePath, "utf8"))
+    .replace(/^SERVER_PORT=\d+$/m, `SERVER_PORT=${port}`)
     .replace(/^VITE_API_URL=.*$/m, `VITE_API_URL=http://localhost:${port}`);
-  await writeFile(join(clientRoot, ".env.example"), clientEnvExample);
-  const logFilePath = join(projectRoot, ".dev.log");
-  await rm(clientEnvPath, { force: true });
-  await rm(serverEnvPath, { force: true });
+  await writeFile(rootEnvExamplePath, rootEnvExample);
+  const logDir = join(projectRoot, "logs", "dev");
+  await mkdir(logDir, { recursive: true });
+  const logFilePath = join(logDir, "dev.log");
+  await rm(rootEnvPath, { force: true });
   await writeFile(logFilePath, "stale session marker\n");
   const child = spawn(process.execPath, ["scripts/dev.mjs"], {
     cwd: projectRoot,
@@ -150,19 +156,22 @@ async function verifyDevRunner(projectRoot, packageManager) {
 
   try {
     const deadline = Date.now() + 30_000;
-    while (!existsSync(clientEnvPath) && Date.now() < deadline) {
+    while (!existsSync(rootEnvPath) && Date.now() < deadline) {
       if (child.exitCode !== null) {
         throw new Error(`Dev runner exited with code ${child.exitCode}.\n${output}`);
       }
       await delay(100);
     }
-    const initializedClientEnv = await readFile(clientEnvPath, "utf8");
-    const apiUrl = /^VITE_API_URL=(.+)$/m.exec(initializedClientEnv)?.[1];
+    const initializedRootEnv = await readFile(rootEnvPath, "utf8");
+    const apiUrl = /^VITE_API_URL=(.+)$/m.exec(initializedRootEnv)?.[1];
     assert(apiUrl, `Dev runner did not initialize the client environment.\n${output}`);
-    const origin = "http://localhost:5173";
+    const origin = `http://localhost:${clientPort}`;
     let healthResponse;
     const healthDeadline = Date.now() + 30_000;
     while (Date.now() < healthDeadline) {
+      if (child.exitCode !== null) {
+        throw new Error(`Dev runner exited with code ${child.exitCode}.\n${output}`);
+      }
       try {
         healthResponse = await fetch(`${apiUrl}/api/health`, {
           headers: { Origin: origin },
@@ -183,14 +192,13 @@ async function verifyDevRunner(projectRoot, packageManager) {
       healthResponse.headers.get("access-control-allow-origin") === origin,
       "Local frontend origin could not access the backend API.",
     );
-    const initializedServerEnv = await readFile(serverEnvPath, "utf8");
     assert(
-      initializedClientEnv.includes(`VITE_API_URL=http://localhost:${port}`),
+      initializedRootEnv.includes(`VITE_API_URL=http://localhost:${port}`),
       "Dev runner did not reset the client API URL to localhost.",
     );
     assert(
-      initializedServerEnv.includes(`PORT=${port}`) &&
-        initializedServerEnv.includes("HOST=localhost"),
+      initializedRootEnv.includes(`SERVER_PORT=${port}`) &&
+        initializedRootEnv.includes("SERVER_HOST=localhost"),
       "Dev runner did not initialize local backend host settings.",
     );
     let localClient;
@@ -208,10 +216,11 @@ async function verifyDevRunner(projectRoot, packageManager) {
     assert(localClient.ok, "Frontend did not serve successfully in local-host mode.");
     let devLog = await readFile(logFilePath, "utf8");
     assert(
-      !devLog.includes("stale session marker") &&
+      devLog.includes("stale session marker") &&
+        devLog.includes("--- session start") &&
         devLog.includes("[client]") &&
         devLog.includes("[server]"),
-      "Dev runner did not clear and record the current session logs.",
+      "Dev runner did not append session separator and record current session logs.",
     );
     const logBeforeConcurrentRunner = await readFile(logFilePath, "utf8");
     const concurrentRunner = await run(process.execPath, ["scripts/dev.mjs"], projectRoot, {
@@ -301,9 +310,7 @@ async function verifyDevRunner(projectRoot, packageManager) {
   await verifyHostMode(projectRoot, packageManager, clientPort);
 
   async function verifyHostMode(projectRoot, packageManager, clientPort) {
-    const projectName = JSON.parse(await readFile(join(projectRoot, "package.json"), "utf8")).name;
-    const clientEnvPath = join(projectRoot, `${projectName}-client`, ".env.local");
-    const serverEnvPath = join(projectRoot, `${projectName}-server`, ".env");
+    const rootEnvPath = join(projectRoot, ".env");
     const child = spawn(process.execPath, ["scripts/dev.mjs", "--host"], {
       cwd: projectRoot,
       detached: process.platform !== "win32",
@@ -324,9 +331,9 @@ async function verifyDevRunner(projectRoot, packageManager) {
         if (child.exitCode !== null) {
           throw new Error(`Host-mode dev runner exited with code ${child.exitCode}.\n${output}`);
         }
-        if (existsSync(clientEnvPath)) {
-          const hostClientEnv = await readFile(clientEnvPath, "utf8");
-          const candidate = /^VITE_API_URL=(.+)$/m.exec(hostClientEnv)?.[1];
+        if (existsSync(rootEnvPath)) {
+          const hostEnv = await readFile(rootEnvPath, "utf8");
+          const candidate = /^VITE_API_URL=(.+)$/m.exec(hostEnv)?.[1];
           if (candidate && !candidate.includes("localhost")) {
             apiUrl = candidate;
             break;
@@ -339,9 +346,9 @@ async function verifyDevRunner(projectRoot, packageManager) {
         `Host mode did not set a LAN API URL.\n${output}`,
       );
       const host = new URL(apiUrl).hostname;
-      const serverEnv = await readFile(serverEnvPath, "utf8");
-      assert(serverEnv.includes("HOST=0.0.0.0"), "Host mode did not bind the backend to all interfaces.");
-      const origin = `http://${host}:5173`;
+      const hostEnv = await readFile(rootEnvPath, "utf8");
+      assert(hostEnv.includes("SERVER_HOST=0.0.0.0"), "Host mode did not bind the backend to all interfaces.");
+      const origin = `http://${host}:${clientPort}`;
       let response;
       const apiDeadline = Date.now() + 30_000;
       while (Date.now() < apiDeadline) {
@@ -431,6 +438,7 @@ cases.push(
     structure: "module",
     axios: true,
     icons: "react-icons",
+    quick: true,
   },
   {
     packageManager: "npm",
@@ -459,6 +467,7 @@ cases.push(
     tailwind: false,
     structure: "module",
     verifyDevRunner: true,
+    quick: true,
   },
   {
     packageManager: "npm",
@@ -466,6 +475,14 @@ cases.push(
     backend: "express",
     tailwind: false,
     structure: "module",
+    quick: true,
+  },
+  {
+    packageManager: "pnpm",
+    language: "js",
+    backend: "express",
+    tailwind: false,
+    quick: true,
   },
   {
     packageManager: "npm",
@@ -483,6 +500,7 @@ cases.push(
     tailwind: false,
     template: "react-ts",
   },
+  // Note: --js and --ts flags apply only to backend; frontend language is determined by template (e.g. vanilla-ts, react-ts).
   {
     packageManager: "npm",
     language: "js",
@@ -696,7 +714,7 @@ try {
     const clientPackage = JSON.parse(
       await readFile(join(clientRoot, "package.json"), "utf8"),
     );
-    const clientEnv = await readFile(join(clientRoot, ".env.local"), "utf8");
+    const rootEnv = await readFile(join(projectRoot, ".env"), "utf8");
     assert(rootPackage.engines.node === ">=20.6", `${name}: missing Node engine requirement`);
     const expectedInstallMode = testCase.installMode ?? "adD";
     assert(
@@ -724,10 +742,12 @@ try {
         `${name}: add-dependency script should exist in ${expectedInstallMode} mode`,
       );
     }
-    assert((await readdir(clientRoot)).includes(".env.example"), `${name}: missing client .env.example`);
+    assert((await readdir(projectRoot)).includes(".env.example"), `${name}: missing root .env.example`);
+    assert(!(await readdir(clientRoot)).includes(".env.example"), `${name}: client folder must not have .env.example`);
+    assert(!(await readdir(clientRoot)).includes(".env.local"), `${name}: client folder must not have .env.local`);
     assert(
-      clientEnv.includes("VITE_API_URL=http://localhost:4000"),
-      `${name}: missing default client API URL`,
+      rootEnv.includes("VITE_API_URL=http://localhost:4000"),
+      `${name}: missing default client API URL in root .env`,
     );
     const clientIndex = await readFile(join(clientRoot, "index.html"), "utf8");
     const hasBackendStatus = clientIndex.includes('src="/backend-status.js"');
@@ -792,18 +812,44 @@ try {
         `${name}: React Router selection does not match the test case`,
       );
     }
-    if (frontendTemplate.startsWith("react") && testCase.router && tailwind) {
-      const homeExtension = frontendTemplate.endsWith("-ts") ? "tsx" : "jsx";
+    if (frontendTemplate.startsWith("react") && testCase.router) {
+      const ext = frontendTemplate.endsWith("-ts") ? "tsx" : "jsx";
+      const mainRouterSource = await readFile(join(clientRoot, "src", `MainRouter.${ext}`), "utf8");
+      const appSource = await readFile(join(clientRoot, "src", `App.${ext}`), "utf8");
       const homeSource = await readFile(
-        join(clientRoot, "src", "Pages", "Home", `Home.${homeExtension}`),
+        join(clientRoot, "src", "Pages", "Home", `Home.${ext}`),
+        "utf8",
+      );
+      const authSource = await readFile(
+        join(clientRoot, "src", "Pages", "Auth", `AuthPage.${ext}`),
         "utf8",
       );
       assert(
-        homeSource.includes(
-          "py-[72px] sm:pt-[clamp(72px,12vw,132px)] sm:pb-[84px]",
-        ),
-        `${name}: Tailwind router Home spacing classes do not match the template.`,
+        mainRouterSource.includes('path: "login"') &&
+          appSource.includes("<Outlet />") &&
+          appSource.includes('to="/login"') &&
+          authSource.includes('to="/"'),
+        `${name}: React Router must keep login nested inside App layout navigation.`,
       );
+      if (tailwind) {
+        assert(
+          homeSource.includes(
+            "py-[72px] sm:pt-[clamp(72px,12vw,132px)] sm:pb-[84px]",
+          ) && homeSource.includes("font-semibold"),
+          `${name}: Tailwind router Home spacing or heading classes do not match the template.`,
+        );
+        assert(
+          !appSource.includes("text-[#5b6861] bg-[#e7eee8] text-[#244b39]"),
+          `${name}: Tailwind active NavLink contains conflicting inactive text color.`,
+        );
+      } else {
+        const appCssSource = await readFile(join(clientRoot, "src", "App.css"), "utf8");
+        assert(
+          appCssSource.includes("@media (max-width: 639px)") &&
+            appCssSource.includes(".eyebrow {\n  margin: 0;\n}"),
+          `${name}: Plain CSS router App.css layout rules do not match Tailwind parity.`,
+        );
+      }
     }
     if (packageManager === "pnpm") {
       assert(
@@ -826,6 +872,11 @@ try {
 
     if (backend === "none") {
       assert(!rootPackage.workspaces.includes(`${name}-server`), `${name}: unexpected server workspace`);
+      assert(!(await readdir(clientRoot)).includes(".env.local"), `${name}: client folder must not have .env.local`);
+      assert(!(await readdir(clientRoot)).includes(".env.example"), `${name}: client folder must not have .env.example`);
+      assert(!(await readdir(clientRoot)).includes(".env"), `${name}: client folder must not have .env`);
+      assert((await readdir(projectRoot)).includes(".env.example"), `${name}: missing root .env.example`);
+      assert((await readdir(projectRoot)).includes(".env"), `${name}: missing root .env`);
     } else {
       const serverPackage = JSON.parse(
         await readFile(join(serverRoot, "package.json"), "utf8"),
@@ -850,19 +901,19 @@ try {
         backend === "basic"
           ? await readFile(join(serverRoot, "src", `basicHandler.${extension}`), "utf8")
           : appSource;
-      const serverEnv = await readFile(join(serverRoot, ".env"), "utf8");
+      const rootEnv = await readFile(join(projectRoot, ".env"), "utf8");
       assert(
-        serverEnv.includes("CORS_ORIGIN=http://localhost:5173"),
-        `${name}: missing default server CORS origin`,
+        rootEnv.includes("SERVER_CORS_ORIGIN=http://localhost:5173"),
+        `${name}: missing default server CORS origin in root .env`,
       );
       assert(
-        serverEnv.includes("HOST=localhost") &&
-          serverSource.includes("process.env.HOST ?? \"localhost\"") &&
+        rootEnv.includes("SERVER_HOST=localhost") &&
+          serverSource.includes("process.env.SERVER_HOST") &&
           serverSource.includes("app.listen(port, host"),
         `${name}: backend does not listen on its configured host`,
       );
       assert(
-        corsSource.includes("process.env.CORS_ORIGIN") && corsSource.includes('.split(",")'),
+        corsSource.includes("process.env.SERVER_CORS_ORIGIN") && corsSource.includes('.split(",")'),
         `${name}: server CORS configuration does not support multiple origins`,
       );
       if (language === "js") {
@@ -888,7 +939,10 @@ try {
           `${name}: missing ${folder}/.gitkeep`,
         );
       }
-      assert((await readdir(serverRoot)).includes(".env.example"), `${name}: missing server .env.example`);
+      assert(!(await readdir(serverRoot)).includes(".env.example"), `${name}: server folder must not have .env.example`);
+      assert(!(await readdir(serverRoot)).includes(".env"), `${name}: server folder must not have .env`);
+      assert((await readdir(projectRoot)).includes(".env.example"), `${name}: missing root .env.example`);
+      assert((await readdir(projectRoot)).includes(".env"), `${name}: missing root .env`);
       assert(
         serverSource.includes("SIGINT") &&
           serverSource.includes("SIGTERM") &&
@@ -960,6 +1014,31 @@ try {
     const build = await run(packageManager, ["run", "build"], projectRoot, process.env);
     assert(build.code === 0, `${name}: workspace build failed.\n${build.output}`);
 
+    if (backend !== "none") {
+      const rootEnv = join(projectRoot, ".env");
+      await appendFile(rootEnv, "\nSERVER_SECRET_SENTINEL=leak-test-xyz\n");
+      const clientBuild = await run(packageManager, ["run", "build"], projectRoot, process.env);
+      assert(clientBuild.code === 0, `${name}: client build with secret sentinel failed.\n${clientBuild.output}`);
+      const clientDist = join(clientRoot, "dist");
+      assert(existsSync(clientDist), `${name}: client dist directory does not exist after build`);
+      async function assertNoLeak(dir) {
+        const entries = await readdir(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          const fullPath = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            await assertNoLeak(fullPath);
+          } else {
+            const content = await readFile(fullPath, "utf8");
+            assert(
+              !content.includes("leak-test-xyz") && !content.includes("SERVER_SECRET_SENTINEL"),
+              `${name}: SECURITY FAILURE: server secret sentinel leaked into client build artifact ${entry.name}!`,
+            );
+          }
+        }
+      }
+      await assertNoLeak(clientDist);
+    }
+
     if (testCase.verifyDevRunner) {
       await verifyDevRunner(projectRoot, packageManager);
     }
@@ -996,16 +1075,16 @@ const server = createApp().listen(0, "127.0.0.1", async () => {
         throw new Error(\`CORS response for \${origin} is missing Vary: Origin.\`);
       }
     }
+    const missingResponse = await fetch(\`http://127.0.0.1:\${port}/missing\`);
+    const missingBody = await missingResponse.json();
+    if (missingResponse.status !== 404 || missingBody.error !== "Not Found") {
+      throw new Error('Backend 404 route did not return JSON { error: "Not Found" }.');
+    }
     if (checkExpressModuleRoutes) {
       const rootResponse = await fetch(\`http://127.0.0.1:\${port}/\`);
       const rootBody = await rootResponse.json();
-      const missingResponse = await fetch(\`http://127.0.0.1:\${port}/missing\`);
-      const missingBody = await missingResponse.json();
       if (!rootResponse.ok || rootBody.message !== "Backend is running") {
         throw new Error("Express module root route did not return its JSON response.");
-      }
-      if (missingResponse.status !== 404 || missingBody.error !== "Not Found") {
-        throw new Error("Express module 404 route did not return JSON.");
       }
     }
   } catch (error) {
@@ -1019,44 +1098,60 @@ const server = createApp().listen(0, "127.0.0.1", async () => {
         serverRoot,
         {
           ...process.env,
-          CORS_ORIGIN: allowedOrigins.join(","),
+          SERVER_CORS_ORIGIN: allowedOrigins.join(","),
         },
       );
       assert(
         corsCheck.code === 0,
         `${name}: CORS origin checks failed.\n${corsCheck.output}`,
       );
+    }
 
-      if (backend === "express") {
-        const [occupiedPort] = await findFreePorts(1);
-        const blocker = createServer();
-        await new Promise((resolve, reject) => {
-          blocker.once("error", reject);
-          blocker.listen(occupiedPort, "127.0.0.1", resolve);
-        });
-        try {
-          const occupiedRun = await run(
-            process.execPath,
-            [join(serverRoot, "src", "server.js")],
-            serverRoot,
-            { ...process.env, PORT: String(occupiedPort), HOST: "127.0.0.1" },
-            10_000,
-          );
-          assert(
-            occupiedRun.code === 1,
-            `${name}: Express server did not exit with code 1 on occupied port.\n${occupiedRun.output}`,
-          );
-          assert(
-            occupiedRun.output.includes(`Port ${occupiedPort} is already in use.`),
-            `${name}: Express server did not report port already in use.\n${occupiedRun.output}`,
-          );
-          assert(
-            !occupiedRun.output.includes("Backend listening"),
-            `${name}: Express server printed 'Backend listening' despite listen failure.\n${occupiedRun.output}`,
-          );
-        } finally {
-          await new Promise((resolve) => blocker.close(resolve));
-        }
+    if (backend === "express") {
+      const [occupiedPort] = await findFreePorts(1);
+      const blocker = createServer();
+      await new Promise((resolve, reject) => {
+        blocker.once("error", reject);
+        blocker.listen(occupiedPort, "127.0.0.1", resolve);
+      });
+      try {
+        const occupiedRun = language === "ts"
+          ? await run(
+              packageManager,
+              ["run", "start"],
+              serverRoot,
+              {
+                ...process.env,
+                SERVER_PORT: String(occupiedPort),
+                SERVER_HOST: "127.0.0.1",
+              },
+              15_000,
+            )
+          : await run(
+              process.execPath,
+              [join(serverRoot, "src", "server.js")],
+              serverRoot,
+              {
+                ...process.env,
+                SERVER_PORT: String(occupiedPort),
+                SERVER_HOST: "127.0.0.1",
+              },
+              10_000,
+            );
+        assert(
+          occupiedRun.code === 1,
+          `${name}: Express server did not exit with code 1 on occupied port.\n${occupiedRun.output}`,
+        );
+        assert(
+          occupiedRun.output.includes(`Port ${occupiedPort} is already in use.`),
+          `${name}: Express server did not report port already in use.\n${occupiedRun.output}`,
+        );
+        assert(
+          !occupiedRun.output.includes("Backend listening"),
+          `${name}: Express server printed 'Backend listening' despite listen failure.\n${occupiedRun.output}`,
+        );
+      } finally {
+        await new Promise((resolve) => blocker.close(resolve));
       }
     }
 

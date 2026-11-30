@@ -12,15 +12,43 @@ import {
   checkRootExecution,
   fetchRegistryPackage,
   hasChangelogEntry,
+  updatePackageVersion,
 } from "../scripts/version-manager.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const vpublishScript = join(root, "scripts", "version-manager.mjs");
 
+const fixtureDir = await mkdtemp(join(tmpdir(), "vpublish-fixture-"));
+const fixturePkgPath = join(fixtureDir, "package.json");
+const fixtureChangelogPath = join(fixtureDir, "CHANGELOG.md");
+
+const initialFixturePkg =
+  JSON.stringify(
+    {
+      name: "create-vanilla-vite",
+      version: "1.2.3",
+    },
+    null,
+    2,
+  ) + "\n";
+
+const initialFixtureChangelog = `# Changelog\n\n## 1.2.2 - 2026-11-19\n\n- Previous release.\n`;
+
+async function resetFixture() {
+  await writeFile(fixturePkgPath, initialFixturePkg);
+  await writeFile(fixtureChangelogPath, initialFixtureChangelog);
+}
+
+await resetFixture();
+
 function runCLI(args, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [vpublishScript, ...args], {
       ...options,
+      env: {
+        VPUBLISH_ROOT: fixtureDir,
+        ...options.env,
+      },
       stdio: ["pipe", "pipe", "pipe"],
     });
     let stdout = "";
@@ -267,11 +295,12 @@ try {
     console.log("  Passed: Failed tests prevent publication.");
   }
 
+  await resetFixture();
   // Test 12: Dry-run stable release publishing
   {
     console.log("Test: Dry-run stable release publishing with explicit version");
-    const originalPkg = await readFile(join(root, "package.json"), "utf8");
-    const originalChangelog = await readFile(join(root, "CHANGELOG.md"), "utf8");
+    const originalPkg = await readFile(fixturePkgPath, "utf8");
+    const originalChangelog = await readFile(fixtureChangelogPath, "utf8");
     const result = await runCLI(["1.3.0", "--dry-run", "--yes"], {
       env: {
         ...process.env,
@@ -291,23 +320,24 @@ try {
       "Output should report successful publication",
     );
     assert.equal(
-      await readFile(join(root, "package.json"), "utf8"),
+      await readFile(fixturePkgPath, "utf8"),
       originalPkg,
       "package.json must be unchanged after dry run",
     );
     assert.equal(
-      await readFile(join(root, "CHANGELOG.md"), "utf8"),
+      await readFile(fixtureChangelogPath, "utf8"),
       originalChangelog,
       "CHANGELOG.md must be unchanged after dry run",
     );
     console.log("  Passed: Stable release publishing executes with 'latest' tag in dry-run without writing files.");
   }
 
+  await resetFixture();
   // Test 13: Prerelease dist-tag publishing
   {
     console.log("Test: Prerelease dist-tag publishing");
-    const originalPkg = await readFile(join(root, "package.json"), "utf8");
-    const originalChangelog = await readFile(join(root, "CHANGELOG.md"), "utf8");
+    const originalPkg = await readFile(fixturePkgPath, "utf8");
+    const originalChangelog = await readFile(fixtureChangelogPath, "utf8");
     const result = await runCLI(["1.3.0-beta.2", "--dry-run", "--yes"], {
       env: {
         ...process.env,
@@ -327,23 +357,24 @@ try {
       "Output should report successful publication",
     );
     assert.equal(
-      await readFile(join(root, "package.json"), "utf8"),
+      await readFile(fixturePkgPath, "utf8"),
       originalPkg,
       "package.json must be unchanged after dry run",
     );
     assert.equal(
-      await readFile(join(root, "CHANGELOG.md"), "utf8"),
+      await readFile(fixtureChangelogPath, "utf8"),
       originalChangelog,
       "CHANGELOG.md must be unchanged after dry run",
     );
     console.log("  Passed: Prerelease publishing uses correct dist-tag without writing files.");
   }
 
+  await resetFixture();
   // Test 14: Interactive version input
   {
     console.log("Test: Interactive version input");
-    const originalPkg = await readFile(join(root, "package.json"), "utf8");
-    const originalChangelog = await readFile(join(root, "CHANGELOG.md"), "utf8");
+    const originalPkg = await readFile(fixturePkgPath, "utf8");
+    const originalChangelog = await readFile(fixtureChangelogPath, "utf8");
     const result = await runCLI(["--dry-run", "--yes"], {
       input: "1.3.0\n",
       env: {
@@ -364,23 +395,24 @@ try {
       "Output should display target version 1.3.0",
     );
     assert.equal(
-      await readFile(join(root, "package.json"), "utf8"),
+      await readFile(fixturePkgPath, "utf8"),
       originalPkg,
       "package.json must be unchanged after dry run",
     );
     assert.equal(
-      await readFile(join(root, "CHANGELOG.md"), "utf8"),
+      await readFile(fixtureChangelogPath, "utf8"),
       originalChangelog,
       "CHANGELOG.md must be unchanged after dry run",
     );
     console.log("  Passed: Interactive version input operates correctly without writing files.");
   }
 
+  await resetFixture();
   // Test 15: Rollback on publish failure
   {
     console.log("Test: Rollback on publish failure restores exact file contents");
-    const originalPkg = await readFile(join(root, "package.json"), "utf8");
-    const originalChangelog = await readFile(join(root, "CHANGELOG.md"), "utf8");
+    const originalPkg = await readFile(fixturePkgPath, "utf8");
+    const originalChangelog = await readFile(fixtureChangelogPath, "utf8");
     const result = await runCLI(["1.3.0", "--yes"], {
       env: {
         ...process.env,
@@ -396,18 +428,19 @@ try {
       "Output should report rollback",
     );
     assert.equal(
-      await readFile(join(root, "package.json"), "utf8"),
+      await readFile(fixturePkgPath, "utf8"),
       originalPkg,
       "package.json must be rolled back to exact original content",
     );
     assert.equal(
-      await readFile(join(root, "CHANGELOG.md"), "utf8"),
+      await readFile(fixtureChangelogPath, "utf8"),
       originalChangelog,
       "CHANGELOG.md must be rolled back to exact original content",
     );
     console.log("  Passed: Rollback cleanly restores package.json and CHANGELOG.md.");
   }
 
+  await resetFixture();
   // Test 16: Changelog check when entry exists
   {
     console.log("Test: Changelog check continues when entry already exists");
@@ -428,6 +461,7 @@ try {
     console.log("  Passed: Changelog check recognizes existing entries and continues.");
   }
 
+  await resetFixture();
   // Test 17: Changelog check prompts when entry does not exist
   {
     console.log("Test: Changelog check prompts when entry does not exist");
@@ -453,6 +487,7 @@ try {
     console.log("  Passed: Changelog check asks for entries when missing.");
   }
 
+  await resetFixture();
   // Test 18: --changelog flag passes entry directly
   {
     console.log("Test: --changelog flag passes changelog entry directly");
@@ -472,8 +507,64 @@ try {
     );
     console.log("  Passed: --changelog flag passes entry directly.");
   }
+
+  // Test 19: CRLF changelog and package.json update
+  {
+    console.log("Test: CRLF changelog and package.json update preserves CRLF and single header");
+    const tempDir = await mkdtemp(join(tmpdir(), "crlf-version-test-"));
+    try {
+      const pkgPath = join(tempDir, "package.json");
+      const changelogPath = join(tempDir, "CHANGELOG.md");
+      const initialPkg = '{\r\n  "name": "crlf-test",\r\n  "version": "1.0.0"\r\n}\r\n';
+      const initialChangelog = "# Changelog\r\n\r\n## 1.0.0 - 2026-01-01\r\n\r\n- Initial release.\r\n";
+      await writeFile(pkgPath, initialPkg);
+      await writeFile(changelogPath, initialChangelog);
+
+      await updatePackageVersion("1.0.1", ["Added CRLF support"], tempDir);
+
+      const updatedChangelog = await readFile(changelogPath, "utf8");
+      const updatedPkg = await readFile(pkgPath, "utf8");
+
+      assert.ok(updatedChangelog.includes("\r\n"), "Changelog should retain CRLF line endings");
+      assert.ok(updatedPkg.includes("\r\n"), "Package.json should retain CRLF line endings");
+
+      const headerMatches = updatedChangelog.match(/^# Changelog/gm);
+      assert.equal(headerMatches?.length, 1, "There must be exactly one '# Changelog' header after update");
+
+      const idxNew = updatedChangelog.indexOf("## 1.0.1");
+      const idxPrev = updatedChangelog.indexOf("## 1.0.0");
+      assert.ok(idxNew !== -1, "New entry should be in changelog");
+      assert.ok(idxPrev !== -1, "Previous entry should remain in changelog");
+      assert.ok(idxNew < idxPrev, "New entry must be above the previous one");
+
+      const parsedPkg = JSON.parse(updatedPkg);
+      assert.equal(parsedPkg.version, "1.0.1", "Package version should be updated to 1.0.1");
+      console.log("  Passed: CRLF changelog and package.json correctly updated without duplicate header.");
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  await resetFixture();
+  // Test 20: --changelog without value before another flag does not consume the next flag
+  {
+    console.log("Test: --changelog followed by another flag preserves subsequent flags");
+    const result = await runCLI(["1.4.2", "--dry-run", "--changelog", "--yes"], {
+      env: {
+        ...process.env,
+        npm_config_registry: mockRegistryUrl,
+        MOCK_NPM_AUTH: "1",
+        SKIP_TESTS: "1",
+        MOCK_PUBLISH: "1",
+      },
+    });
+    assert.equal(result.code, 0, "--yes after empty --changelog must still auto-confirm without hanging");
+    assert.ok(result.output.includes("Successfully published"), "Dry-run publish should complete cleanly");
+    console.log("  Passed: --changelog does not swallow subsequent CLI flags.");
+  }
 } finally {
   await new Promise((resolve) => mockRegistryServer.close(resolve));
 }
 
+await rm(fixtureDir, { recursive: true, force: true });
 console.log("\nAll version manager tests passed successfully!\n");

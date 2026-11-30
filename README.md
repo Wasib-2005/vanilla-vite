@@ -79,7 +79,7 @@ For npm, also forward the update-check option with `--`:
 npm create vanilla-vite@latest my-app -- --no-update-check
 ```
 
-The optional backend supports JavaScript or TypeScript, either basic Node.js or Express, and a simple or module-based folder layout. Express and the module-based layout are preselected by default; Express adds Express, CORS, and dotenv, enables JSON parsing, and provides `GET /api/health`, returning `{ "status": "ok" }`. The basic Node.js server uses dotenv to load `.env`, supports CORS, returns the same health response, and responds with JSON 404s for unknown paths. In the Express module layout, `/` and `/api/health` return JSON and unknown paths return a JSON 404. When a backend is selected, the generated frontend includes a **Check connection** button that requests `/api/health` and reports whether the backend is reachable. This works with or without React Router and is omitted for frontend-only projects. Both backend layouts create the `src/app` and `src/server` entry points. The simple layout has `routes`, `controllers`, `middleware`, and `config` folders; the module-based layout has `module`, `config`, `middleware`, and `utils` folders plus `mainRouter`. The `--default` flag selects the simple layout without prompting.
+The optional backend supports JavaScript or TypeScript, either basic Node.js or Express, and a simple or module-based folder layout. Express and the module-based layout are preselected by default; Express adds Express, CORS, and dotenv, enables JSON parsing, and provides `GET /api/health`, returning `{ "status": "ok" }`. Both Express and basic Node.js servers in both simple and module-based layouts use dotenv to load `.env`, support CORS, return `{ "message": "Backend is running" }` at `/`, `{ "status": "ok" }` at `/api/health`, and respond with JSON 404s (`{ "error": "Not Found" }`) for unknown paths. When a backend is selected, the generated frontend includes a **Check connection** button that requests `/api/health` and reports whether the backend is reachable. This works with or without React Router and is omitted for frontend-only projects. Both backend layouts create the `src/app` and `src/server` entry points. The simple layout has `routes`, `controllers`, `middleware`, and `config` folders; the module-based layout has `module`, `config`, `middleware`, and `utils` folders plus `mainRouter`. The `--default` flag selects the simple layout without prompting.
 
 Pass `--default` after the project name to use the simple backend folder layout without prompting:
 
@@ -92,14 +92,26 @@ The generated project structure is:
 
 ```text
 my-app/
-├── my-app-client/       # Vite app; choose React or another Vite template
-├── my-app-server/       # optional backend
+├── .env              # git-ignored, real values
+├── .env.example      # committed template
+├── logs/             # git-ignored log files
+├── my-app-client/    # Vite app; choose React or another Vite template
+├── my-app-server/    # optional backend (if selected)
 ├── scripts/
 ├── package.json
 └── pnpm-workspace.yaml  # used by pnpm; npm uses package.json workspaces
 ```
 
-The frontend gets a `.env.local` file with `VITE_API_URL=http://localhost:4000` and a tracked `.env.example` template. If you choose a backend, it gets a `.env` file with `PORT=4000`, `HOST=localhost`, and `CORS_ORIGIN=http://localhost:5173,http://127.0.0.1:5173`, plus its own `.env.example`. On startup, the development runner recreates either ignored local environment file from `.env.example` when it is missing. The local `.env` files are ignored by Git.
+A single root `.env` is shared by both client and server, accompanied by a committed `.env.example` template:
+- Client variables use `VITE_*` (e.g. `VITE_API_URL`). Vite exposes only `VITE_*` keys to browser bundles.
+- Server variables use `SERVER_*` (e.g. `SERVER_PORT=4000`, `SERVER_HOST=localhost`, `SERVER_CORS_ORIGIN=http://localhost:5173,http://127.0.0.1:5173`).
+- Common system variables configure logging:
+  - `SYSTEM_ENVIRONMENT`: `development` (default) or `production`.
+  - `SYSTEM_LOG_LEVEL`: `error`, `warn`, `info` (default), or `debug`.
+  - `SYSTEM_LOG_SIZE`: strict 1024-based limit matching `^[1-9]\d*(KB|MB|GB)$` (default `10MB`).
+  - `SYSTEM_LOG_STORAGE`: directory containing the log folder (default `./`).
+
+On startup, the development runner recreates a missing root `.env` from `.env.example`. If an older project contains legacy `client/.env.local` or `server/.env` files, the runner displays a single warning notice indicating that configuration has moved to the root `.env`. The runner never reads from or deletes those legacy files.
 
 ## Run the project
 
@@ -112,11 +124,55 @@ pnpm dev
 npm run dev
 ```
 
-At startup, the runner displays the dependency commands and a highlighted shortcut panel. Only one development runner per project is supported; a second instance exits without clearing the active runner's log. Logs are combined by default. Press `g` to split client and server logs side by side with a divider, press it again to stack the logs with a horizontal divider, and once more to return to the combined view. The split layouts use headings and dividers rather than enclosing boxes. App output and runner notices are recorded in the root `.dev.log` file, which is cleared each time `dev` starts. New log lines append without clearing earlier output, including when either app restarts. Pressing `g` redraws the current view from that file. Press `r` to restart both apps, `h` to toggle network hosting, `c` to clear the terminal and empty `.dev.log`, or Ctrl+C to stop. Enabling `h` sets the client `VITE_API_URL` to the preferred LAN IPv4 address, binds the backend to `0.0.0.0`, and configures backend CORS for localhost and every detected IPv4 interface (including container bridges), then restarts both apps; disabling it restores localhost values. The selected hosting mode is kept when you later press `r`.
+### Custom ports
+
+You can specify custom ports for the frontend client and backend server directly on the `dev` command using flexible flags, colons, or equals signs:
+
+```bash
+# Set backend port
+pnpm dev backend:5000
+# or with aliases:
+pnpm dev b:5000
+pnpm dev b=5000
+pnpm dev server:5000
+pnpm dev s=5000
+
+# Set frontend port
+pnpm dev frontend:3000
+# or with aliases:
+pnpm dev client:3000
+pnpm dev c:3000
+pnpm dev f=3000
+
+# Set both ports together
+pnpm dev b:5000 c:3000
+pnpm dev backend=5000 frontend=3000
+pnpm dev 3000:5000
+
+# With npm:
+npm run dev -- b:5000 c:3000
+```
+
+When custom ports are specified, the development runner automatically:
+1. Configures `SERVER_PORT` in the root `.env` and launches the server on that port.
+2. Configures Vite `--port` and launches the frontend on that port.
+3. Synchronizes `VITE_API_URL` in the root `.env`.
+4. Synchronizes `SERVER_CORS_ORIGIN` in the root `.env` to allow cross-origin requests from the new frontend port.
+5. Persists `VITE_PORT` in the root `.env` so health checks (`pnpm check`) stay synchronized. When no custom port is specified and a stale `VITE_PORT` exists, the runner resets it to `5173` so `dev` and `check` never disagree.
+
+At startup, the runner displays the dependency commands and a highlighted shortcut panel. Only one development runner per project is supported; a second instance exits without clearing the active runner's log. Logs are combined by default. Press `g` to split client and server logs side by side with a divider, press it again to stack the logs with a horizontal divider, and once more to return to the combined view. The split layouts use headings and dividers rather than enclosing boxes.
+
+### Logging and Rotation
+
+Development output is logged to `<SYSTEM_LOG_STORAGE>/logs/<dev|production>/`:
+- The dev runner writes all runner notices and child stdout/stderr to `logs/dev/dev.log`. A `--- session start <ISO timestamp> ---` separator is written at startup rather than clearing earlier logs.
+- Standalone backend server processes (`pnpm server` or production) log directly to `logs/production/server.log` (or `logs/dev/server.log`), filtered by `SYSTEM_LOG_LEVEL`. When managed by the dev runner, the backend server skips redundant file logging.
+- Pressing `g` redraws the terminal layout from an in-memory ring buffer.
+- Pressing `c` clears the terminal and in-memory buffer without truncating the log file on disk.
+- When the active log file reaches `SYSTEM_LOG_SIZE`, it is rotated to `<prefix>.<YYYYMMDD-HHmmss>.log` (with numeric `-N` suffix on timestamp collision). The newest 5 rotated logs for each process (`dev` or `server`) are retained while older rotated files are pruned without affecting the other process's logs.
+- Press `r` to restart both apps, `h` to toggle network hosting, or Ctrl+C to stop. Enabling `h` sets `VITE_API_URL` to the preferred LAN IPv4 address, binds `SERVER_HOST` to `0.0.0.0`, and configures `SERVER_CORS_ORIGIN` for localhost and every detected IPv4 interface, then restarts both apps; disabling it restores localhost values. The selected hosting mode is kept when you later press `r`.
 Pass `--host` when creating a project to start with network hosting enabled.
-The generated Vite config enables `server.strictPort`; if port 5173 is already in
-use, the client process stops with a port-in-use error rather than silently
-switching ports.
+At startup, the runner verifies whether the default or configured ports (5173 for client, 4000 for backend server) are available. If a port is occupied, the runner displays platform-specific instructions to free the port (Linux `fuser` / `kill` or Windows PowerShell / `taskkill`) and prompts whether to run on port+1, enter a custom port, retry, or exit. When a new port is chosen, the runner automatically updates `.env` (`VITE_PORT`, `SERVER_PORT`, `SERVER_CORS_ORIGIN`, and `VITE_API_URL`) to keep all client and server endpoints synchronized.
 
 Run one workspace individually. Add `dev` to run it in development mode:
 
@@ -133,6 +189,25 @@ npm run client
 npm run server
 npm run client -- dev
 ```
+
+### Project health check
+
+Run project diagnostics to verify workspace structure, installed dependencies, port availability, environment/CORS configuration, hosting interfaces, and code syntax/types:
+
+```bash
+pnpm check
+# or with npm:
+npm run check
+```
+
+To automatically fix missing environment files from templates:
+```bash
+pnpm check --fix
+# or with npm:
+npm run check -- --fix
+```
+
+If any port conflicts, missing packages, or configuration mismatches are detected, `pnpm check` details the issues along with actionable fix instructions.
 
 The server commands are only available if you chose a backend.
 
@@ -317,7 +392,7 @@ Package publishing is intended to be performed EITHER via the local CLI `pnpm vp
 ### Port conflicts
 
 - If port 5173 is in use, Vite stops with a port error due to `strictPort: true`. Free port 5173 or modify `vite.config` to use another port.
-- If backend port 4000 is in use, Express logs `Port 4000 is already in use.` and exits cleanly with non-zero exit code. Change `PORT` in `[server-folder]/.env`.
+- If backend port 4000 is in use, Express logs `Port 4000 is already in use.` and exits cleanly with non-zero exit code. Change `SERVER_PORT` in `.env`.
 
 ### Root execution error on publish
 

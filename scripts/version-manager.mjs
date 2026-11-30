@@ -2,9 +2,10 @@
 
 import spawn from "cross-spawn";
 import { readFile, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -150,7 +151,7 @@ export async function runValidationChecks() {
     ? Number(process.env.VPUBLISH_TEST_TIMEOUT_MS)
     : 20 * 60 * 1000;
   try {
-    await execCommand("pnpm", ["run", "test:smoke", "--", "--quick"], {
+    await execCommand(process.execPath, [join(root, "test", "smoke.mjs"), "--quick"], {
       cwd: root,
       timeout,
     });
@@ -168,30 +169,34 @@ export function hasChangelogEntry(changelogContent, version) {
   return pattern.test(changelogContent);
 }
 
-export async function updatePackageVersion(newVersion, changelogEntries = []) {
-  const pkgPath = join(root, "package.json");
+export async function updatePackageVersion(newVersion, changelogEntries = [], projectRoot = root) {
+  const pkgPath = join(projectRoot, "package.json");
   const pkgContent = await readFile(pkgPath, "utf8");
+  const pkgEol = pkgContent.includes("\r\n") ? "\r\n" : "\n";
   const pkg = JSON.parse(pkgContent);
   pkg.version = newVersion;
-  await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+  const serializedPkg = JSON.stringify(pkg, null, 2).replace(/\n/g, pkgEol) + pkgEol;
+  await writeFile(pkgPath, serializedPkg);
 
-  const changelogPath = join(root, "CHANGELOG.md");
+  const changelogPath = join(projectRoot, "CHANGELOG.md");
   try {
     let changelog = await readFile(changelogPath, "utf8");
     if (!hasChangelogEntry(changelog, newVersion)) {
+      const eol = changelog.includes("\r\n") ? "\r\n" : "\n";
       const today = new Date().toISOString().split("T")[0];
       const items =
         changelogEntries.length > 0
           ? changelogEntries
               .map((entry) => (entry.startsWith("- ") || entry.startsWith("* ") ? entry : `- ${entry}`))
-              .join("\n")
+              .join(eol)
           : `- Release version ${newVersion}.`;
-      const newEntry = `## ${newVersion} - ${today}\n\n${items}\n\n`;
-      const headerIndex = changelog.indexOf("\n\n");
-      if (headerIndex !== -1) {
-        changelog = changelog.slice(0, headerIndex + 2) + newEntry + changelog.slice(headerIndex + 2);
+      const newEntry = `## ${newVersion} - ${today}${eol}${eol}${items}${eol}${eol}`;
+      const blankMatch = changelog.match(/\r?\n\r?\n/);
+      if (blankMatch && blankMatch.index !== undefined) {
+        const insertPos = blankMatch.index + blankMatch[0].length;
+        changelog = changelog.slice(0, insertPos) + newEntry + changelog.slice(insertPos);
       } else {
-        changelog = `# Changelog\n\n${newEntry}${changelog}`;
+        changelog = `# Changelog${eol}${eol}${newEntry}${changelog}`;
       }
       await writeFile(changelogPath, changelog);
     }
@@ -200,18 +205,25 @@ export async function updatePackageVersion(newVersion, changelogEntries = []) {
   }
 }
 
-export async function publishPackage(distTag, dryRun = false) {
-  const publishArgs = [
-    "publish",
-    "--access",
-    "public",
-    "--tag",
-    distTag,
-    "--no-git-checks",
-  ];
+export async function publishPackage(distTag, dryRun = false, projectRoot = root) {
+  const pnpmCheck = spawn.sync("pnpm", ["--version"], { stdio: "ignore" });
+  const pm = pnpmCheck.status === 0 || process.env.npm_config_user_agent?.startsWith("pnpm/")
+    ? "pnpm"
+    : "npm";
+  const publishArgs =
+    pm === "pnpm"
+      ? [
+          "publish",
+          "--access",
+          "public",
+          "--tag",
+          distTag,
+          "--no-git-checks",
+        ]
+      : ["publish", "--access", "public", "--tag", distTag];
   if (dryRun) publishArgs.push("--dry-run");
 
-  console.log(`\nExecuting: pnpm ${publishArgs.join(" ")}`);
+  console.log(`\nExecuting: ${pm} ${publishArgs.join(" ")}`);
   if (process.env.MOCK_PUBLISH === "fail") {
     throw new Error("Mock publish failed");
   }
@@ -219,10 +231,21 @@ export async function publishPackage(distTag, dryRun = false) {
     console.log("[Dry-run/mock] Package published successfully.");
     return { code: 0 };
   }
-  return execCommand("pnpm", publishArgs, { cwd: root, stdio: "inherit" });
+  return execCommand(pm, publishArgs, { cwd: projectRoot, stdio: "inherit" });
 }
 
-export async function main(cliArgs = process.argv.slice(2)) {
+async function promptQuestion(rl, promptText) {
+  const ac = new AbortController();
+  const onClose = () => ac.abort();
+  rl.once("close", onClose);
+  try {
+    return await rl.question(promptText, { signal: ac.signal });
+  } finally {
+    rl.off("close", onClose);
+  }
+}
+
+export async function main(cliArgs = process.argv.slice(2), projectRoot = process.env.VPUBLISH_ROOT || root) {
   const allowRoot = cliArgs.includes("--allow-root");
   const allowDowngrade = cliArgs.includes("--allow-downgrade") || process.env.ALLOW_DOWNGRADE === "1";
   const dryRun = cliArgs.includes("--dry-run");
@@ -241,7 +264,7 @@ export async function main(cliArgs = process.argv.slice(2)) {
 
   let pkg;
   try {
-    pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+    pkg = JSON.parse(await readFile(join(projectRoot, "package.json"), "utf8"));
   } catch (error) {
     console.error(`Unable to read package.json: ${error.message}`);
     process.exit(1);
@@ -268,7 +291,9 @@ export async function main(cliArgs = process.argv.slice(2)) {
   for (let i = 0; i < cliArgs.length; i++) {
     const arg = cliArgs[i];
     if (arg === "--changelog") {
-      i++;
+      if (cliArgs[i + 1] && !cliArgs[i + 1].startsWith("-")) {
+        i++;
+      }
       continue;
     }
     if (!arg.startsWith("-")) {
@@ -284,7 +309,7 @@ export async function main(cliArgs = process.argv.slice(2)) {
 
     const rl = createInterface({ input: stdin, output: stdout });
     try {
-      requestedVersion = (await rl.question("Enter the new version: ")).trim();
+      requestedVersion = (await promptQuestion(rl, "Enter the new version: ")).trim();
     } catch {
       requestedVersion = "";
     } finally {
@@ -328,7 +353,7 @@ export async function main(cliArgs = process.argv.slice(2)) {
 
   const distTag = getDistTag(requestedVersion);
 
-  const changelogPath = join(root, "CHANGELOG.md");
+  const changelogPath = join(projectRoot, "CHANGELOG.md");
   let changelogContent = "";
   try {
     changelogContent = await readFile(changelogPath, "utf8");
@@ -365,7 +390,7 @@ export async function main(cliArgs = process.argv.slice(2)) {
       try {
         while (true) {
           const promptText = changelogEntries.length === 0 ? "Entry: " : "Entry (empty line to finish): ";
-          const line = (await rl.question(promptText)).trim();
+          const line = (await promptQuestion(rl, promptText)).trim();
           if (!line) break;
           changelogEntries.push(line);
         }
@@ -401,7 +426,8 @@ export async function main(cliArgs = process.argv.slice(2)) {
     let confirmed = false;
     try {
       const answer = (
-        await rl.question(
+        await promptQuestion(
+          rl,
           `Publish ${pkg.name}@${requestedVersion} under tag "${distTag}"? (y/N): `,
         )
       )
@@ -438,7 +464,7 @@ export async function main(cliArgs = process.argv.slice(2)) {
     }
   }
 
-  const pkgPath = join(root, "package.json");
+  const pkgPath = join(projectRoot, "package.json");
   const originalPkg = await readFile(pkgPath, "utf8");
   let originalChangelog = null;
   try {
@@ -449,7 +475,7 @@ export async function main(cliArgs = process.argv.slice(2)) {
 
   if (!dryRun) {
     try {
-      await updatePackageVersion(requestedVersion, changelogEntries);
+      await updatePackageVersion(requestedVersion, changelogEntries, projectRoot);
       console.log(`Updated package.json version to ${requestedVersion}`);
     } catch (error) {
       console.error(`Failed to update local version files: ${error.message}`);
@@ -458,7 +484,7 @@ export async function main(cliArgs = process.argv.slice(2)) {
   }
 
   try {
-    await publishPackage(distTag, dryRun);
+    await publishPackage(distTag, dryRun, projectRoot);
     console.log(`\nSuccessfully published ${pkg.name}@${requestedVersion} (${distTag})!`);
   } catch (error) {
     console.error(`\nPublishing failed: ${error.message}`);
@@ -477,7 +503,23 @@ export async function main(cliArgs = process.argv.slice(2)) {
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+const isMain = Boolean(
+  process.argv[1] &&
+    (() => {
+      try {
+        const scriptPath = fileURLToPath(import.meta.url);
+        try {
+          return realpathSync(process.argv[1]) === realpathSync(scriptPath);
+        } catch {
+          return resolve(process.argv[1]) === resolve(scriptPath);
+        }
+      } catch {
+        return false;
+      }
+    })(),
+);
+
+if (isMain) {
   main().catch((error) => {
     console.error(`Unexpected error: ${error.message}`);
     process.exit(1);

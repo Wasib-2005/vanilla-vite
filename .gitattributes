@@ -1,0 +1,3 @@
+bin/*.mjs text eol=lf
+scripts/version-manager.mjs text eol=lf
+

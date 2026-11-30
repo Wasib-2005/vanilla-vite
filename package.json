@@ -1,6 +1,6 @@
 {
   "name": "create-vanilla-vite",
-  "version": "1.2.3",
+  "version": "1.2.5",
   "description": "Scaffold a React or Vite app with an optional Node.js or Express backend",
   "type": "module",
   "repository": {
@@ -21,14 +21,19 @@
     "scripts/install-info.mjs",
     "scripts/add-dependency.mjs",
     "scripts/toggle-feature.mjs",
+    "scripts/check-project.mjs",
+    "scripts/lib/env.mjs",
     "CHANGELOG.md",
     "README.md"
   ],
   "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "start": "node scripts/dev.mjs",
     "test": "node test/fixes.test.mjs && node test/version-manager.test.mjs && node test/smoke.mjs --quick",
     "test:unit": "node test/fixes.test.mjs && node test/version-manager.test.mjs",
     "test:smoke": "node test/smoke.mjs",
     "vpublish": "node scripts/version-manager.mjs",
+    "check": "node scripts/check-project.mjs",
     "turn-on": "node scripts/toggle-feature.mjs on",
     "trun-on": "node scripts/toggle-feature.mjs on",
     "tN": "node scripts/toggle-feature.mjs on",

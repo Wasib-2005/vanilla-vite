@@ -2,10 +2,16 @@ node_modules/
 **/node_modules/
 **/dist/
 **/coverage/
+.env
+.env.*
 **/.env*
 !**/.env.example
+!.env.example
+logs/
 npm-debug.log*
 pnpm-debug.log*
 package-lock.json
 .dev.log
 .dev.lock
+.env.local
+.env.*.local

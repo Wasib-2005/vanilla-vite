@@ -4,31 +4,54 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const project = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+let project;
+try {
+  project = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+} catch (error) {
+  if (error.code === "ENOENT") {
+    console.error(`Error: Missing package.json at ${join(root, "package.json")}`);
+    process.exit(1);
+  }
+  throw error;
+}
 const installStatePath = join(root, ".install-state");
 if (process.argv.includes("--complete")) {
   await writeFile(installStatePath, "installed\n");
   process.exit(0);
 }
 const workspaces = await Promise.all(
-  project.workspaces.map(async (workspace) => ({
-    path: join(root, workspace),
-    manifest: JSON.parse(await readFile(join(root, workspace, "package.json"), "utf8")),
-  })),
+  (project.workspaces ?? []).map(async (workspace) => {
+    const pkgPath = join(root, workspace, "package.json");
+    try {
+      const manifest = JSON.parse(await readFile(pkgPath, "utf8"));
+      return {
+        path: join(root, workspace),
+        manifest,
+      };
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        console.error(`Error: Missing package.json in workspace "${workspace}" (${pkgPath})`);
+        process.exit(1);
+      }
+      throw error;
+    }
+  }),
 );
-const declaredDependencies = [
-  ...Object.keys(project.dependencies ?? {}),
-  ...Object.keys(project.devDependencies ?? {}),
-  ...workspaces.flatMap(({ manifest }) => [
-    ...Object.keys(manifest.dependencies ?? {}),
-    ...Object.keys(manifest.devDependencies ?? {}),
-  ]),
-];
-const hasInstalledDependencies = declaredDependencies.some(
-  (dependency) =>
-    existsSync(join(root, "node_modules", dependency)) ||
-    workspaces.some(({ path }) => existsSync(join(path, "node_modules", dependency))),
-);
+const hasInstalledDependencies = () => {
+  const declaredDependencies = [
+    ...Object.keys(project.dependencies ?? {}),
+    ...Object.keys(project.devDependencies ?? {}),
+    ...workspaces.flatMap(({ manifest }) => [
+      ...Object.keys(manifest.dependencies ?? {}),
+      ...Object.keys(manifest.devDependencies ?? {}),
+    ]),
+  ];
+  return declaredDependencies.some(
+    (dependency) =>
+      existsSync(join(root, "node_modules", dependency)) ||
+      workspaces.some(({ path }) => existsSync(join(path, "node_modules", dependency))),
+  );
+};
 let installState;
 try {
   installState = (await readFile(installStatePath, "utf8")).trim();
@@ -38,15 +61,24 @@ try {
 const freshInstall = installState === undefined && process.env.npm_command === "install";
 
 const installMode = project.vanillaVite?.installMode ?? "adD";
+const isCI = Boolean(
+  process.env.CI &&
+    process.env.CI !== "false" &&
+    process.env.CI !== "0" &&
+    process.env.CI !== "",
+);
+const isPnpm = process.env.npm_config_user_agent
+  ? process.env.npm_config_user_agent.startsWith("pnpm/")
+  : existsSync(join(root, "pnpm-workspace.yaml")) ||
+    existsSync(join(root, "pnpm-lock.yaml"));
 
 if (installMode === "both") {
   if (
     process.env.VANILLA_VITE_ALLOW_INSTALL !== "1" &&
-    process.env.CI === undefined &&
+    !isCI &&
     process.env.npm_command !== "ci" &&
     installState !== undefined
   ) {
-    const isPnpm = process.env.npm_config_user_agent?.startsWith("pnpm/");
     console.log(
       isPnpm
         ? "Tip: `pnpm adD <package>` lets you pick the workspace."
@@ -56,12 +88,11 @@ if (installMode === "both") {
 } else if (installMode === "adD") {
   if (
     process.env.VANILLA_VITE_ALLOW_INSTALL !== "1" &&
-    process.env.CI === undefined &&
+    !isCI &&
     process.env.npm_command !== "ci" &&
     !freshInstall &&
-    (installState === "installing" || installState === "installed" || hasInstalledDependencies)
+    (installState === "installing" || installState === "installed" || hasInstalledDependencies())
   ) {
-    const isPnpm = process.env.npm_config_user_agent?.startsWith("pnpm/");
     const syncCmd = isPnpm ? "pnpm adD" : "npm run adD";
     const allowCmd = isPnpm
       ? "VANILLA_VITE_ALLOW_INSTALL=1 pnpm install"
@@ -85,7 +116,7 @@ if (installMode === "both") {
 
 if (
   process.env.VANILLA_VITE_ALLOW_INSTALL === "1" ||
-  process.env.CI !== undefined ||
+  isCI ||
   process.env.npm_command === "ci" ||
   freshInstall ||
   installMode === "plain" ||
