@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer } from "node:net";
 import spawn from "cross-spawn";
+import { isPortFree } from "../scripts/dev.mjs";
 
 const cliPath = fileURLToPath(new URL("../bin/create-template.mjs", import.meta.url));
 const tempRoot = await mkdtemp(join(tmpdir(), "create-vanilla-vite-smoke-"));
@@ -80,27 +81,35 @@ function delay(milliseconds) {
 }
 
 async function findFreePorts(count) {
-  const servers = [];
-  try {
-    for (let index = 0; index < count; index += 1) {
-      const server = createServer();
-      await new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", resolve);
-      });
-      servers.push(server);
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const servers = [];
+    let ports = [];
+    try {
+      for (let index = 0; index < count; index += 1) {
+        const server = createServer();
+        await new Promise((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(0, "127.0.0.1", resolve);
+        });
+        servers.push(server);
+      }
+      ports = servers.map((server) => server.address().port);
+    } finally {
+      await Promise.all(
+        servers.map(
+          (server) =>
+            new Promise((resolve, reject) => {
+              server.close((error) => (error ? reject(error) : resolve()));
+            }),
+        ),
+      );
     }
-    return servers.map((server) => server.address().port);
-  } finally {
-    await Promise.all(
-      servers.map(
-        (server) =>
-          new Promise((resolve, reject) => {
-            server.close((error) => (error ? reject(error) : resolve()));
-          }),
-      ),
-    );
+    const checks = await Promise.all(ports.map((port) => isPortFree(port)));
+    if (checks.every(Boolean)) {
+      return ports;
+    }
   }
+  throw new Error(`Unable to find ${count} free ports across all interfaces.`);
 }
 
 async function verifyDevRunner(projectRoot, packageManager) {

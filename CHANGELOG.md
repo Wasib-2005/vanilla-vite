@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.7 - 2026-12-01
+
+- Guarded `hostEnabled` and `cliPorts` parsing in `scripts/dev.mjs` with `isMain` so importing helpers in tests does not parse the caller's CLI flags.
+- Replaced hardcoded and random test port selection in `test/fixes.test.mjs`, `test/smoke.mjs`, and `test/version-manager.test.mjs` with cross-interface ephemeral free-port probing (`isPortFree`, `findConsecutiveFreePorts`, `getFreePort`, and port `0` bindings) for Windows CI reliability.
+
 ## 1.2.6 - 2026-12-01
 
 - Guarded `signalChild` in `scripts/dev.mjs` to check `typeof child.kill === "function"` and fall back to `process.kill(child.pid, signal)` on Windows or custom child objects.

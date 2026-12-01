@@ -161,7 +161,6 @@ console.log("Running version manager unit and integration tests...\n");
 }
 
 // 4. Mock npm registry server for integration tests
-const mockRegistryPort = 48000 + Math.floor(Math.random() * 1000);
 let mockRegistryHandler = () => ({ status: 404, body: {} });
 const mockRegistryServer = createServer((req, res) => {
   const result = mockRegistryHandler(req);
@@ -171,8 +170,10 @@ const mockRegistryServer = createServer((req, res) => {
 
 await new Promise((resolve, reject) => {
   mockRegistryServer.once("error", reject);
-  mockRegistryServer.listen(mockRegistryPort, "127.0.0.1", resolve);
+  mockRegistryServer.listen(0, "127.0.0.1", resolve);
 });
+const mockRegistryAddr = mockRegistryServer.address();
+const mockRegistryPort = typeof mockRegistryAddr === "object" && mockRegistryAddr ? mockRegistryAddr.port : 0;
 const mockRegistryUrl = `http://127.0.0.1:${mockRegistryPort}`;
 
 try {
@@ -274,7 +275,14 @@ try {
   // Test 10: Registry failure handling
   {
     console.log("Test: Network/registry failure handling");
-    const badPort = 49999;
+    const closedServer = createServer();
+    await new Promise((resolve, reject) => {
+      closedServer.once("error", reject);
+      closedServer.listen(0, "127.0.0.1", resolve);
+    });
+    const closedAddr = closedServer.address();
+    const badPort = typeof closedAddr === "object" && closedAddr ? closedAddr.port : 49999;
+    await new Promise((resolve) => closedServer.close(resolve));
     const result = await runCLI(["1.2.2", "--dry-run", "--yes"], {
       env: {
         ...process.env,

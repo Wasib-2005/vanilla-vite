@@ -461,7 +461,7 @@ const colors = { client: 36, server: 35, dev: 90 };
 let stopping = false;
 let restarting = false;
 let pendingChildEnvWrite = Promise.resolve();
-let hostEnabled = process.argv.includes("--host") || process.argv.includes("-h");
+let hostEnabled = isMain ? (process.argv.includes("--host") || process.argv.includes("-h")) : false;
 const hasServer = apps.some((app) => app.name === "server");
 const logLayouts = hasServer
   ? ["combined", "side-by-side", "stacked"]
@@ -580,7 +580,9 @@ export function parsePortArgs(rawArgs) {
   return { clientPort, serverPort };
 }
 
-const cliPorts = parsePortArgs(process.argv.slice(2));
+const cliPorts = isMain
+  ? parsePortArgs(process.argv.slice(2))
+  : { clientPort: null, serverPort: null };
 let configuredClientPort = cliPorts.clientPort ?? "5173";
 let configuredServerPort = cliPorts.serverPort;
 let currentServerPort = configuredServerPort ?? "4000";

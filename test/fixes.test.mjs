@@ -73,25 +73,89 @@ function runProcess(command, args, options = {}) {
 }
 
 async function getTwoFreePorts() {
-  const s1 = createServer();
-  const s2 = createServer();
-  await new Promise((resolve, reject) => {
-    s1.once("error", reject);
-    s1.listen(0, resolve);
-  });
-  await new Promise((resolve, reject) => {
-    s2.once("error", reject);
-    s2.listen(0, resolve);
-  });
-  const addr1 = s1.address();
-  const addr2 = s2.address();
-  const p1 = typeof addr1 === "object" && addr1 ? addr1.port : 0;
-  const p2 = typeof addr2 === "object" && addr2 ? addr2.port : 0;
-  await Promise.all([
-    new Promise((resolve) => s1.close(resolve)),
-    new Promise((resolve) => s2.close(resolve)),
-  ]);
-  return [p1, p2];
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const s1 = createServer();
+    const s2 = createServer();
+    await new Promise((resolve, reject) => {
+      s1.once("error", reject);
+      s1.listen(0, "127.0.0.1", resolve);
+    });
+    await new Promise((resolve, reject) => {
+      s2.once("error", reject);
+      s2.listen(0, "127.0.0.1", resolve);
+    });
+    const addr1 = s1.address();
+    const addr2 = s2.address();
+    const p1 = typeof addr1 === "object" && addr1 ? addr1.port : 0;
+    const p2 = typeof addr2 === "object" && addr2 ? addr2.port : 0;
+    await Promise.all([
+      new Promise((resolve) => s1.close(resolve)),
+      new Promise((resolve) => s2.close(resolve)),
+    ]);
+    if (p1 && p2 && (await isPortFree(p1)) && (await isPortFree(p2))) {
+      return [p1, p2];
+    }
+  }
+  throw new Error("Unable to find two free ports across all interfaces.");
+}
+
+async function getFreePort(excludedPorts = new Set()) {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const srv = createServer();
+    await new Promise((resolve, reject) => {
+      srv.once("error", reject);
+      srv.listen(0, "127.0.0.1", resolve);
+    });
+    const addr = srv.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    await new Promise((resolve) => srv.close(resolve));
+    if (port && !excludedPorts.has(port) && (await isPortFree(port))) {
+      return port;
+    }
+  }
+  for (let port = 20000; port < 45000; port += 1) {
+    if (!excludedPorts.has(port) && (await isPortFree(port))) {
+      return port;
+    }
+  }
+  throw new Error("Unable to find a free port.");
+}
+
+async function findConsecutiveFreePorts(count) {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    const srv = createServer();
+    await new Promise((resolve, reject) => {
+      srv.once("error", reject);
+      srv.listen(0, "127.0.0.1", resolve);
+    });
+    const addr = srv.address();
+    const base = typeof addr === "object" && addr ? addr.port : 0;
+    await new Promise((resolve) => srv.close(resolve));
+    if (!base || base + count - 1 > 65535) continue;
+    let allFree = true;
+    for (let offset = 0; offset < count; offset += 1) {
+      if (!(await isPortFree(base + offset))) {
+        allFree = false;
+        break;
+      }
+    }
+    if (allFree) {
+      return Array.from({ length: count }, (_, offset) => base + offset);
+    }
+  }
+  for (let base = 20000; base + count - 1 < 45000; base += 1) {
+    let allFree = true;
+    for (let offset = 0; offset < count; offset += 1) {
+      if (!(await isPortFree(base + offset))) {
+        allFree = false;
+        break;
+      }
+    }
+    if (allFree) {
+      return Array.from({ length: count }, (_, offset) => base + offset);
+    }
+  }
+  throw new Error(`Unable to find ${count} consecutive free ports.`);
 }
 
 async function setupFakePnpm(fakeBinDir, helperBody) {
@@ -2271,7 +2335,11 @@ export function createApp() {
 // 43. Port availability check, kill instructions, and interactive port resolution
 {
   console.log("Test: Port availability check, kill instructions, and interactive port resolution");
-  const testPort = 49152 + Math.floor(Math.random() * 1000);
+  const [testPort] = await findConsecutiveFreePorts(3);
+  const freeProbePort = await getFreePort(new Set([testPort, testPort + 1, testPort + 2, 5173]));
+  const customTargetPort = await getFreePort(
+    new Set([testPort, testPort + 1, testPort + 2, freeProbePort, 5173]),
+  );
   const blocker = createServer();
   await new Promise((resolve, reject) => {
     blocker.once("error", reject);
@@ -2283,8 +2351,8 @@ export function createApp() {
     const freeBusy = await isPortFree(testPort);
     assert.equal(freeBusy, false, `Port ${testPort} must be reported as busy`);
 
-    const freeFree = await isPortFree(testPort + 20);
-    assert.equal(freeFree, true, `Port ${testPort + 20} must be reported as free`);
+    const freeFree = await isPortFree(freeProbePort);
+    assert.equal(freeFree, true, `Port ${freeProbePort} must be reported as free`);
 
     // 2. getKillPortInstructions includes OS-specific command
     const instructions = getKillPortInstructions(testPort);
@@ -2297,10 +2365,10 @@ export function createApp() {
 
     // 3. resolveAvailablePort when free
     const resolvedFree = await resolveAvailablePort({
-      initialPort: testPort + 20,
+      initialPort: freeProbePort,
       name: "server",
     });
-    assert.equal(resolvedFree, testPort + 20, "Available port should be returned immediately");
+    assert.equal(resolvedFree, freeProbePort, "Available port should be returned immediately");
 
     // 4. resolveAvailablePort when busy in non-interactive mode
     await assert.rejects(
@@ -2354,7 +2422,6 @@ export function createApp() {
     }
 
     // 7. resolveAvailablePort with custom port number input
-    const customTargetPort = testPort + 50;
     const chosenPortC = await resolveAvailablePort({
       initialPort: testPort,
       name: "server",
