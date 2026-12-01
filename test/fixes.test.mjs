@@ -108,6 +108,17 @@ async function setupFakePnpm(fakeBinDir, helperBody) {
   await writeFile(cmdPath, `@echo off\r\n"${process.execPath}" "${helperPath}" %*\r\n`);
 }
 
+function buildTestEnv(overrides = {}, removeKeys = []) {
+  const env = { ...process.env };
+  const removeSet = new Set(removeKeys.map((key) => key.toLowerCase()));
+  for (const key of Object.keys(env)) {
+    if (removeSet.has(key.toLowerCase())) {
+      delete env[key];
+    }
+  }
+  return { ...env, ...overrides };
+}
+
 console.log("Running bug fix unit tests...\n");
 
 // 1. Express and Basic Server startup error handling (EADDRINUSE)
@@ -754,17 +765,11 @@ setInterval(() => {}, 1000);
   const tempDir = await mkdtemp(join(tmpdir(), "add-dep-sync-test-"));
   try {
     const binDir = join(tempDir, "bin");
-    await mkdir(binDir, { recursive: true });
-    const pnpmSh = join(binDir, "pnpm");
-    await writeFile(
-      pnpmSh,
-      "#!/bin/sh\necho \"FAKE_PNPM_ARGS: $@\"\necho \"VANILLA_VITE_ALLOW_INSTALL=$VANILLA_VITE_ALLOW_INSTALL\"\nexit 0\n",
-    );
-    await chmod(pnpmSh, 0o755);
-    const pnpmCmd = join(binDir, "pnpm.cmd");
-    await writeFile(
-      pnpmCmd,
-      "@echo off\r\necho FAKE_PNPM_ARGS: %*\r\necho VANILLA_VITE_ALLOW_INSTALL=%VANILLA_VITE_ALLOW_INSTALL%\r\nexit /b 0\r\n",
+    await setupFakePnpm(
+      binDir,
+      `console.log("FAKE_PNPM_ARGS: " + process.argv.slice(2).join(" "));
+console.log("VANILLA_VITE_ALLOW_INSTALL=" + (process.env.VANILLA_VITE_ALLOW_INSTALL ?? ""));
+`,
     );
 
     // Run the script from the repo's scripts directory so cross-spawn resolves
@@ -774,11 +779,13 @@ setInterval(() => {}, 1000);
       [join(root, "scripts", "add-dependency.mjs")],
       {
         cwd: tempDir,
-        env: {
-          ...process.env,
-          PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
-          npm_config_user_agent: "pnpm/9.0.0",
-        },
+        env: buildTestEnv(
+          {
+            PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+            npm_config_user_agent: "pnpm/9.0.0",
+          },
+          ["PATH"],
+        ),
       },
     );
     assert.equal(result.code, 0, `add-dependency must exit with code 0, got ${result.code}`);
@@ -1315,33 +1322,35 @@ appendFileSync(process.env.FAKE_CALLS_LOG, JSON.stringify(process.argv.slice(2))
   const tempDir = await mkdtemp(join(tmpdir(), "add-dep-nontty-test-"));
   try {
     const binDir = join(tempDir, "bin");
-    await mkdir(binDir, { recursive: true });
-
-    const crossSpawnDir = join(tempDir, "node_modules", "cross-spawn");
-    await mkdir(crossSpawnDir, { recursive: true });
-    await writeFile(
-      join(crossSpawnDir, "package.json"),
-      JSON.stringify({ name: "cross-spawn", main: "index.js", type: "module" }),
-    );
-    await writeFile(
-      join(crossSpawnDir, "index.js"),
-      `import { spawn } from "node:child_process";
-export default function crossSpawn(cmd, args, opts) {
-  return spawn(cmd, args, opts);
-}
+    await setupFakePnpm(
+      binDir,
+      `console.log("PNPM_RUN: " + process.argv.slice(2).join(" "));
 `,
     );
-    const pnpmSh = join(binDir, "pnpm");
-    await writeFile(
-      pnpmSh,
-      "#!/bin/sh\necho \"PNPM_RUN: $@\"\nexit 0\n",
-    );
-    await chmod(pnpmSh, 0o755);
-    const pnpmCmd = join(binDir, "pnpm.cmd");
-    await writeFile(
-      pnpmCmd,
-      "@echo off\r\necho PNPM_RUN: %*\r\nexit /b 0\r\n",
-    );
+
+    await mkdir(join(tempDir, "node_modules"), { recursive: true });
+    if (existsSync(join(root, "node_modules", "cross-spawn"))) {
+      await symlink(
+        join(root, "node_modules", "cross-spawn"),
+        join(tempDir, "node_modules", "cross-spawn"),
+        "junction",
+      );
+    } else {
+      const crossSpawnDir = join(tempDir, "node_modules", "cross-spawn");
+      await mkdir(crossSpawnDir, { recursive: true });
+      await writeFile(
+        join(crossSpawnDir, "package.json"),
+        JSON.stringify({ name: "cross-spawn", main: "index.js", type: "module" }),
+      );
+      await writeFile(
+        join(crossSpawnDir, "index.js"),
+        `import { spawn } from "node:child_process";
+export default function crossSpawn(cmd, args, opts) {
+  return spawn(cmd, args, { ...opts, shell: process.platform === "win32" });
+}
+`,
+      );
+    }
 
     const pkg = {
       name: "test-app",
@@ -1352,20 +1361,24 @@ export default function crossSpawn(cmd, args, opts) {
     const scriptContent = await readFile(join(root, "scripts", "add-dependency.mjs"), "utf8");
     await writeFile(join(tempDir, "scripts", "add-dependency.mjs"), scriptContent);
 
+    const envWithFake = buildTestEnv(
+      {
+        PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+        npm_config_user_agent: "pnpm/9.0.0",
+      },
+      ["PATH"],
+    );
+
     // Non-TTY without root flag: defaults to client workspace
     const clientResult = await runProcess(
       process.execPath,
       [join(tempDir, "scripts", "add-dependency.mjs"), "canvas-confetti"],
       {
         cwd: tempDir,
-        env: {
-          ...process.env,
-          PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
-          npm_config_user_agent: "pnpm/9.0.0",
-        },
+        env: envWithFake,
       },
     );
-    assert.equal(clientResult.code, 0, "add-dependency in non-TTY must not fail");
+    assert.equal(clientResult.code, 0, `add-dependency in non-TTY must not fail:\n${clientResult.output}`);
     assert.ok(
       clientResult.output.includes("PNPM_RUN: --filter app-client add canvas-confetti"),
       `Should default to client workspace, got:\n${clientResult.output}`,
@@ -1377,14 +1390,10 @@ export default function crossSpawn(cmd, args, opts) {
       [join(tempDir, "scripts", "add-dependency.mjs"), "-w", "typescript"],
       {
         cwd: tempDir,
-        env: {
-          ...process.env,
-          PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
-          npm_config_user_agent: "pnpm/9.0.0",
-        },
+        env: envWithFake,
       },
     );
-    assert.equal(rootResult.code, 0, "add-dependency in non-TTY with -w must not fail");
+    assert.equal(rootResult.code, 0, `add-dependency in non-TTY with -w must not fail:\n${rootResult.output}`);
     assert.ok(
       rootResult.output.includes("PNPM_RUN: add --workspace-root typescript"),
       `Should default to workspace root with -w, got:\n${rootResult.output}`,
@@ -3172,12 +3181,11 @@ process.exit(0);
     await chmod(join(pnpmOnlyBin, "pnpm"), 0o755);
     await writeFile(join(pnpmOnlyBin, "pnpm.cmd"), `@echo off\r\n"${process.execPath}" "${fakePnpmCli}" %*\r\n`);
 
-    const isolatedCliEnv = {
-      ...process.env,
-      PATH: pnpmOnlyBin,
-      npm_config_user_agent: undefined,
-    };
-    delete isolatedCliEnv.npm_config_user_agent;
+    const baseWinPath = process.platform === "win32" ? `${process.env.SystemRoot || "C:\\Windows"}\\System32` : "";
+    const isolatedCliEnv = buildTestEnv(
+      { PATH: baseWinPath ? `${pnpmOnlyBin};${baseWinPath}` : pnpmOnlyBin },
+      ["PATH", "npm_config_user_agent"],
+    );
     const pnpmOnlyRes = await runProcess(
       process.execPath,
       [join(root, "bin", "create-template.mjs"), "only-pnpm-app", "--yes", "--template=vanilla", "--backend=none", "--no-tailwind", "--no-axios", "--no-start", "--no-update-check"],

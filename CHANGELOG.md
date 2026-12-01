@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.6 - 2026-12-01
+
+- Guarded `signalChild` in `scripts/dev.mjs` to check `typeof child.kill === "function"` and fall back to `process.kill(child.pid, signal)` on Windows or custom child objects.
+- Updated `checkRootExecution` in `scripts/version-manager.mjs` to rely on `typeof process.getuid === "function"` without a platform exclusion so mocked root checks work consistently on Windows.
+- Hardened Windows test compatibility in `test/fixes.test.mjs` and `test/version-manager.test.mjs` with case-insensitive `buildTestEnv` overrides, Node-backed `setupFakePnpm` stubs, and Windows junction/shell fallbacks.
+
 ## 1.2.5 - 2026-11-24
 
 - Consolidated client and server environment files into a single root `.env` and committed `.env.example` template; eliminated redundant client `.env.local` and server `.env` files.

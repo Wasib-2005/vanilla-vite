@@ -75,7 +75,7 @@ export function getDistTag(version) {
 
 export function checkRootExecution(env = process.env) {
   if (env.ALLOW_ROOT_PUBLISH === "1") return false;
-  if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() === 0) {
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
     return true;
   }
   return false;

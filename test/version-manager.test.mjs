@@ -42,6 +42,17 @@ async function resetFixture() {
   await writeFile(fixtureChangelogPath, initialFixtureChangelog);
 }
 
+function buildTestEnv(overrides = {}, removeKeys = []) {
+  const env = { ...process.env };
+  const removeSet = new Set(removeKeys.map((key) => key.toLowerCase()));
+  for (const key of Object.keys(env)) {
+    if (removeSet.has(key.toLowerCase())) {
+      delete env[key];
+    }
+  }
+  return { ...env, ...overrides };
+}
+
 await resetFixture();
 
 function runCLI(args, options = {}) {
@@ -130,7 +141,10 @@ console.log("Running version manager unit and integration tests...\n");
     const child = spawn(
       process.execPath,
       ["--import", "data:text/javascript,process.getuid=()=>0;", rootTestScript, "1.2.2"],
-      { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ALLOW_ROOT_PUBLISH: undefined } },
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: buildTestEnv({ VPUBLISH_ROOT: fixtureDir }, ["ALLOW_ROOT_PUBLISH"]),
+      },
     );
     let out = "";
     child.stdout.on("data", (d) => (out += d));
@@ -685,12 +699,10 @@ process.exit(1);
       await writeCliStub(npmBinDir, "npm", makeStubScript(npmStateFile, "npm"));
 
       const baseWinPath = process.platform === "win32" ? `${process.env.SystemRoot || "C:\\Windows"}\\System32` : "";
-      const npmEnv = {
-        ...process.env,
-        MOCK_NPM_AUTH: undefined,
-        CI: undefined,
-        PATH: baseWinPath ? `${npmBinDir};${baseWinPath}` : npmBinDir,
-      };
+      const npmEnv = buildTestEnv(
+        { PATH: baseWinPath ? `${npmBinDir};${baseWinPath}` : npmBinDir },
+        ["PATH", "MOCK_NPM_AUTH", "CI"],
+      );
       assert.equal(await checkNpmAuth("https://registry.npmjs.org", npmEnv), false);
       const npmFlow = await ensureNpmAuth("https://registry.npmjs.org", {
         interactive: true,
@@ -709,12 +721,10 @@ process.exit(1);
       await mkdir(pnpmBinDir, { recursive: true });
       await writeCliStub(pnpmBinDir, "pnpm", makeStubScript(pnpmStateFile, "pnpm"));
 
-      const pnpmEnv = {
-        ...process.env,
-        MOCK_NPM_AUTH: undefined,
-        CI: undefined,
-        PATH: baseWinPath ? `${pnpmBinDir};${baseWinPath}` : pnpmBinDir,
-      };
+      const pnpmEnv = buildTestEnv(
+        { PATH: baseWinPath ? `${pnpmBinDir};${baseWinPath}` : pnpmBinDir },
+        ["PATH", "MOCK_NPM_AUTH", "CI"],
+      );
       assert.equal(await checkNpmAuth("https://registry.npmjs.org", pnpmEnv), false);
       const usedCli = await runNpmLogin("https://registry.npmjs.org", pnpmEnv);
       assert.equal(usedCli, "pnpm", "runNpmLogin should fall back to pnpm when npm is unavailable");

@@ -1252,8 +1252,10 @@ export function signalChild(child, signal) {
   try {
     if (process.platform !== "win32" && child.pid) {
       process.kill(-child.pid, signal);
-    } else {
+    } else if (typeof child.kill === "function") {
       child.kill(signal);
+    } else if (child.pid) {
+      process.kill(child.pid, signal);
     }
   } catch (error) {
     if (error.code !== "ESRCH") throw error;
