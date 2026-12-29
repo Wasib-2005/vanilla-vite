@@ -513,6 +513,12 @@ export function updateDatabaseUrlInEnv(contents, value) {
 export function backendFiles(language, framework, database = "none") {
   const extension = language;
   const typeAnnotation = language === "ts" ? ": number" : "";
+  const databaseLabel = {
+    "mongodb-mongoose": "MongoDB with Mongoose",
+    mongodb: "MongoDB native driver",
+    postgresql: "PostgreSQL",
+    mysql: "MySQL",
+  }[database];
   const env = serverEnvSource(language);
   const logger = serverLoggerSource(language);
   const app = framework === "express"
@@ -632,7 +638,7 @@ export function handleRequest(
 `
       : null;
   const listenErrorParam = language === "ts" ? "error?: Error" : "error";
-  const server = `import "./config/env.${extension}";
+  const server = `${databaseLabel ? `import { system } from "./config/env.${extension}";` : `import "./config/env.${extension}";`}
 import { logger } from "./config/logger.${extension}";
 import { createApp } from "./app.${extension}";
 ${database !== "none" && database !== "custom" ? `import { connectDatabase, disconnectDatabase } from "./config/database.${extension}";\n` : ""}
@@ -657,6 +663,7 @@ try {
   process.exit(1);
 }
 if (!databaseConnected) logger.warn("DATABASE_URL is not set; starting without a database connection.");
+else logger.info(system.environment === "production" ? "Database connected" : ${JSON.stringify(`Database connected using ${databaseLabel}`)});
 ` : ""}
 const app = createApp();
 const server = app.listen(port, host, (${listenErrorParam}) => {

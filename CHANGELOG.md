@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.8 - 2026-12-29
+## 1.2.81 - 2026-12-29
 
 - Added optional MongoDB, PostgreSQL, and MySQL backend integrations with connection-string testing and retry/edit/skip setup.
 - Hardened database setup so interruptions or setup errors preserve the generated project, and safely save supported connection strings without exposing credentials.

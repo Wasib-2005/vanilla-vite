@@ -1684,6 +1684,12 @@ export default function crossSpawn(cmd, args, opts) {
     postgresql: 'import { Pool } from "pg";',
     mysql: 'import mysql from "mysql2/promise";',
   };
+  const databaseLabels = {
+    "mongodb-mongoose": "MongoDB with Mongoose",
+    mongodb: "MongoDB native driver",
+    postgresql: "PostgreSQL",
+    mysql: "MySQL",
+  };
   const tempDir = await mkdtemp(join(tmpdir(), "database-source-test-"));
   try {
     await writeFile(join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
@@ -1795,6 +1801,26 @@ export default function crossSpawn(cmd, args, opts) {
       'logger.warn("DATABASE_URL is not set; starting without a database connection.")',
     ),
   );
+  assert.ok(
+    postgresServer.includes(
+      'system.environment === "production" ? "Database connected" : "Database connected using PostgreSQL"',
+    ),
+  );
+  for (const language of ["js", "ts"]) {
+    for (const database of Object.keys(expectedImports)) {
+      const generatedServer = backendFiles(language, "express", database).server;
+      assert.ok(
+        generatedServer.includes(
+          `Database connected using ${databaseLabels[database]}`,
+        ),
+        `${database} ${language} server must log a successful database connection`,
+      );
+      assert.ok(
+        generatedServer.includes('system.environment === "production" ? "Database connected"'),
+        `${database} ${language} production log must not reveal the database driver`,
+      );
+    }
+  }
   assert.ok(postgresServer.includes("await disconnectDatabase();"));
   assert.ok(databaseSource("ts", "mysql").includes("mysql.createPool({ uri: connectionString"));
   assert.ok(databaseSource("js", "postgresql").includes('nextPool.query("SELECT 1")'));
