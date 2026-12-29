@@ -81,6 +81,8 @@ npm create vanilla-vite@latest my-app -- --no-update-check
 
 The optional backend supports JavaScript or TypeScript, either basic Node.js or Express, and a simple or module-based folder layout. Express and the module-based layout are preselected by default; Express adds Express, CORS, and dotenv, enables JSON parsing, and provides `GET /api/health`, returning `{ "status": "ok" }`. Both Express and basic Node.js servers in both simple and module-based layouts use dotenv to load `.env`, support CORS, return `{ "message": "Backend is running" }` at `/`, `{ "status": "ok" }` at `/api/health`, and respond with JSON 404s (`{ "error": "Not Found" }`) for unknown paths. When a backend is selected, the generated frontend includes a **Check connection** button that requests `/api/health` and reports whether the backend is reachable. This works with or without React Router and is omitted for frontend-only projects. Both backend layouts create the `src/app` and `src/server` entry points. The simple layout has `routes`, `controllers`, `middleware`, and `config` folders; the module-based layout has `module`, `config`, `middleware`, and `utils` folders plus `mainRouter`. The `--default` flag selects the simple layout without prompting.
 
+Backend setup can optionally add MongoDB with Mongoose, MongoDB's native driver, PostgreSQL, or MySQL. The prompt defaults to no database, including in `--yes` runs. The matching server dependency and a database connection module are generated. After dependencies install, setup asks for a connection string and tests it; a failed test offers retry, edit, or skip. A successful string is saved only in the git-ignored root `.env`. If skipped or left blank, the backend still starts without a database; add `DATABASE_URL` to `.env` later to enable the generated integration. Choosing DIY adds no database dependency or connection code.
+
 Pass `--default` after the project name to use the simple backend folder layout without prompting:
 
 ```bash
@@ -105,6 +107,7 @@ my-app/
 A single root `.env` is shared by both client and server, accompanied by a committed `.env.example` template:
 - Client variables use `VITE_*` (e.g. `VITE_API_URL`). Vite exposes only `VITE_*` keys to browser bundles.
 - Server variables use `SERVER_*` (e.g. `SERVER_PORT=4000`, `SERVER_HOST=localhost`, `SERVER_CORS_ORIGIN=http://localhost:5173,http://127.0.0.1:5173`).
+- Database integrations use `DATABASE_URL` in the server environment. Keep real credentials in the git-ignored `.env`, never in the committed `.env.example`.
 - Common system variables configure logging:
   - `SYSTEM_ENVIRONMENT`: `development` (default) or `production`.
   - `SYSTEM_LOG_LEVEL`: `error`, `warn`, `info` (default), or `debug`.

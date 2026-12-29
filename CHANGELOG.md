@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.8 - 2026-12-29
+
+- Added optional MongoDB, PostgreSQL, and MySQL backend integrations with connection-string testing and retry/edit/skip setup.
+- Hardened database setup so interruptions or setup errors preserve the generated project, and safely save supported connection strings without exposing credentials.
+- Added generated database getters and verified connection cleanup for failed startup checks.
+
 ## 1.2.7 - 2026-12-01
 
 - Guarded `hostEnabled` and `cliPorts` parsing in `scripts/dev.mjs` with `isMain` so importing helpers in tests does not parse the caller's CLI flags.

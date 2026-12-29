@@ -8,7 +8,7 @@ import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export function expressErrorHandlerParameters(language) {
   return language === "ts"
@@ -340,7 +340,177 @@ export const logger = {
 `;
 }
 
-export function backendFiles(language, framework) {
+export function databaseSource(language, database) {
+  const typed = language === "ts";
+  const stringType = typed ? ": string | undefined" : "";
+  const returnType = typed ? ": Promise<boolean>" : "";
+  const clientType = (type) => (typed ? `: ${type} | undefined` : "");
+
+  if (database === "mongodb-mongoose") {
+    return `import mongoose from "mongoose";
+
+export async function connectDatabase(connectionString${stringType} = process.env.DATABASE_URL)${returnType} {
+  if (!connectionString?.trim()) return false;
+  try {
+    await mongoose.connect(connectionString, { serverSelectionTimeoutMS: 5000 });
+    return true;
+  } catch (error) {
+    try {
+      await mongoose.disconnect();
+    } catch (closeError) {
+      throw new AggregateError([error, closeError], "MongoDB connection failed and could not be closed.");
+    }
+    throw error;
+  }
+}
+
+export function getDatabase() {
+  const database = mongoose.connection.db;
+  if (mongoose.connection.readyState !== 1 || !database) {
+    throw new Error("MongoDB is not connected.");
+  }
+  return database;
+}
+
+export async function disconnectDatabase() {
+  if (mongoose.connection.readyState !== 0) await mongoose.disconnect();
+}
+`;
+  }
+  if (database === "mongodb") {
+    return `import { MongoClient } from "mongodb";
+
+let client${clientType("MongoClient")};
+
+export async function connectDatabase(connectionString${stringType} = process.env.DATABASE_URL)${returnType} {
+  if (!connectionString?.trim()) return false;
+  const nextClient = new MongoClient(connectionString, { serverSelectionTimeoutMS: 5000 });
+  try {
+    await nextClient.connect();
+    await nextClient.db().command({ ping: 1 });
+    client = nextClient;
+    return true;
+  } catch (error) {
+    try {
+      await nextClient.close();
+    } catch (closeError) {
+      throw new AggregateError([error, closeError], "MongoDB connection failed and the client could not be closed.");
+    }
+    throw error;
+  }
+}
+
+export function getDatabase() {
+  if (!client) throw new Error("MongoDB is not connected.");
+  return client.db();
+}
+
+export async function disconnectDatabase() {
+  if (client) {
+    const activeClient = client;
+    client = undefined;
+    await activeClient.close();
+  }
+}
+`;
+  }
+  if (database === "postgresql") {
+    return `import { Pool } from "pg";
+
+let pool${clientType("Pool")};
+
+export async function connectDatabase(connectionString${stringType} = process.env.DATABASE_URL)${returnType} {
+  if (!connectionString?.trim()) return false;
+  const nextPool = new Pool({ connectionString, connectionTimeoutMillis: 5000 });
+  nextPool.on("error", (error) => {
+    console.error("PostgreSQL pool error:", error.message);
+  });
+  try {
+    await nextPool.query("SELECT 1");
+    pool = nextPool;
+    return true;
+  } catch (error) {
+    try {
+      await nextPool.end();
+    } catch (closeError) {
+      throw new AggregateError([error, closeError], "PostgreSQL connection failed and the pool could not be closed.");
+    }
+    throw error;
+  }
+}
+
+export function getPool() {
+  if (!pool) throw new Error("PostgreSQL is not connected.");
+  return pool;
+}
+
+export async function disconnectDatabase() {
+  if (pool) {
+    const activePool = pool;
+    pool = undefined;
+    await activePool.end();
+  }
+}
+`;
+  }
+  if (database === "mysql") {
+    return `import mysql from "mysql2/promise";
+
+let pool${typed ? ": ReturnType<typeof mysql.createPool> | undefined" : ""};
+
+export async function connectDatabase(connectionString${stringType} = process.env.DATABASE_URL)${returnType} {
+  if (!connectionString?.trim()) return false;
+  const nextPool = mysql.createPool({ uri: connectionString, connectTimeout: 5000 });
+  try {
+    await nextPool.query("SELECT 1");
+    pool = nextPool;
+    return true;
+  } catch (error) {
+    try {
+      await nextPool.end();
+    } catch (closeError) {
+      throw new AggregateError([error, closeError], "MySQL connection failed and the pool could not be closed.");
+    }
+    throw error;
+  }
+}
+
+export function getPool() {
+  if (!pool) throw new Error("MySQL is not connected.");
+  return pool;
+}
+
+export async function disconnectDatabase() {
+  if (pool) {
+    const activePool = pool;
+    pool = undefined;
+    await activePool.end();
+  }
+}
+`;
+  }
+  throw new Error(`Unsupported database integration: ${database}`);
+}
+
+export function updateDatabaseUrlInEnv(contents, value) {
+  if (/[\r\n]/.test(value)) {
+    throw new Error("Database connection strings cannot contain newlines.");
+  }
+  const quote = ["'", '"', "`"].find(
+    (delimiter) =>
+      !value.includes(delimiter) &&
+      !(delimiter === '"' && /\\[nr]/.test(value)),
+  );
+  if (!quote) {
+    throw new Error("Database connection string contains unsupported quote characters.");
+  }
+  const nextLine = `DATABASE_URL=${quote}${value}${quote}`;
+  return /^DATABASE_URL=.*$/m.test(contents)
+    ? contents.replace(/^DATABASE_URL=.*$/m, () => nextLine)
+    : `${contents.trimEnd()}\n${nextLine}\n`;
+}
+
+export function backendFiles(language, framework, database = "none") {
   const extension = language;
   const typeAnnotation = language === "ts" ? ": number" : "";
   const env = serverEnvSource(language);
@@ -465,6 +635,7 @@ export function handleRequest(
   const server = `import "./config/env.${extension}";
 import { logger } from "./config/logger.${extension}";
 import { createApp } from "./app.${extension}";
+${database !== "none" && database !== "custom" ? `import { connectDatabase, disconnectDatabase } from "./config/database.${extension}";\n` : ""}
 
 function parsePort(value${language === "ts" ? ": string | undefined" : ""})${typeAnnotation} {
   if (!value || value.trim() === "") return 4000;
@@ -478,6 +649,15 @@ function parsePort(value${language === "ts" ? ": string | undefined" : ""})${typ
 
 const port${typeAnnotation} = parsePort(process.env.SERVER_PORT);
 const host = (process.env.SERVER_HOST ?? "").trim() || "localhost";
+${database !== "none" && database !== "custom" ? `let databaseConnected${language === "ts" ? ": boolean" : ""} = false;
+try {
+  databaseConnected = await connectDatabase();
+} catch (error) {
+  logger.error("Database connection failed:", error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
+if (!databaseConnected) logger.warn("DATABASE_URL is not set; starting without a database connection.");
+` : ""}
 const app = createApp();
 const server = app.listen(port, host, (${listenErrorParam}) => {
   if (error) return;
@@ -501,7 +681,7 @@ function shutdown() {
     process.exit(1);
   }, 10_000);
   forceExitTimer.unref?.();
-  server.close((error) => {
+  server.close(async (error) => {
     clearTimeout(forceExitTimer);
     if (error && "code" in error && error.code === "ERR_SERVER_NOT_RUNNING") {
       return;
@@ -512,6 +692,15 @@ function shutdown() {
     } else {
       logger.info("Server closed");
     }
+${database !== "none" && database !== "custom" ? `    if (databaseConnected) {
+      try {
+        await disconnectDatabase();
+      } catch (disconnectError) {
+        logger.error("Unable to disconnect from the database:", disconnectError);
+        process.exitCode = 1;
+      }
+    }
+` : ""}
   });
   server.closeIdleConnections?.();
 }
@@ -1348,6 +1537,7 @@ function detectDefaultPackageManager() {
 const packageManager = requestedPackageManager ?? detectDefaultPackageManager();
 const root = resolve(process.cwd(), projectName);
 let rootCreated = false;
+let databaseSetupActive = false;
 const clientFolder = `${projectName}-client`;
 const serverFolder = `${projectName}-server`;
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -1376,6 +1566,10 @@ const removeIncompleteProject = async () => {
   }
 };
 const handleCreationSignal = async () => {
+  if (databaseSetupActive) {
+    console.error("\nDatabase setup interrupted. The project was kept.");
+    process.exit(130);
+  }
   if (creationCancelled) return;
   creationCancelled = true;
   const child = activeChild;
@@ -1970,8 +2164,21 @@ async function createBackend(serverRoot) {
           { label: "Simple — standard folders", value: "simple" },
           { label: "Module-based — organized by feature (default)", value: "module" },
         ], 1, "yellow");
+  const database = await chooseOption(
+    "Would you like to add a database integration?",
+    [
+      { label: "No database for now (default)", value: "none" },
+      { label: "MongoDB with Mongoose", value: "mongodb-mongoose" },
+      { label: "MongoDB native driver", value: "mongodb" },
+      { label: "PostgreSQL", value: "postgresql" },
+      { label: "MySQL", value: "mysql" },
+      { label: "I'll configure a database myself", value: "custom" },
+    ],
+    0,
+    "yellow",
+  );
   const typed = language === "ts";
-  let { app, server, basicHandler, env, logger } = backendFiles(language, framework);
+  let { app, server, basicHandler, env, logger } = backendFiles(language, framework, database);
   const sourceRoot = join(serverRoot, "src");
   const folders =
     structure === "simple"
@@ -2049,6 +2256,12 @@ export function createApp() {
   }
   await writeFile(join(sourceRoot, "config", `env.${language}`), env);
   await writeFile(join(sourceRoot, "config", `logger.${language}`), logger);
+  if (database !== "none" && database !== "custom") {
+    await writeFile(
+      join(sourceRoot, "config", `database.${language}`),
+      databaseSource(language, database),
+    );
+  }
   await writeFile(join(sourceRoot, `app.${language}`), app);
   await writeFile(join(sourceRoot, `server.${language}`), server);
 
@@ -2065,6 +2278,13 @@ export function createApp() {
     framework === "express"
       ? { express: "^5", cors: "^2.8.5", dotenv: "^16" }
       : { dotenv: "^16" };
+  const databaseDependencies = {
+    "mongodb-mongoose": { mongoose: "^8" },
+    mongodb: { mongodb: "^6" },
+    postgresql: { pg: "^8" },
+    mysql: { mysql2: "^3" },
+  }[database] ?? {};
+  const allDependencies = { ...dependencies, ...databaseDependencies };
   const packageJson = {
     name: serverFolder,
     version: "1.0.0",
@@ -2073,17 +2293,18 @@ export function createApp() {
     scripts,
     ...(typed
       ? {
-          dependencies: { ...dependencies, tsx: "^4" },
+          dependencies: { ...allDependencies, tsx: "^4" },
           devDependencies: {
             ...(framework === "express"
               ? { "@types/cors": "^2.8.19", "@types/express": "^5" }
               : {}),
             "@types/node": "^22",
+            ...(database === "postgresql" ? { "@types/pg": "^8" } : {}),
             typescript: "^5",
           },
         }
-      : Object.keys(dependencies).length
-        ? { dependencies }
+      : Object.keys(allDependencies).length
+        ? { dependencies: allDependencies }
         : {}),
   };
   await writeFile(join(serverRoot, "package.json"), `${JSON.stringify(packageJson, null, 2)}\n`);
@@ -2109,6 +2330,109 @@ export function createApp() {
       )}\n`,
     );
   }
+  return { database, language };
+}
+
+async function setupDatabaseConnection(serverRoot, { database, language }) {
+  if (database === "none" || database === "custom") return;
+
+  const envPath = join(root, ".env");
+  const promptForConnectionString = async () => {
+    const prompt = createInterface({ input: stdin, output: stdout });
+    try {
+      return (await prompt.question("Enter your database connection string (leave blank to skip): ")).trim();
+    } finally {
+      prompt.close();
+    }
+  };
+  const saveConnectionString = async (value) => {
+    const contents = await readFile(envPath, "utf8");
+    await writeFile(envPath, updateDatabaseUrlInEnv(contents, value));
+  };
+
+  let connectionString = await promptForConnectionString();
+  while (connectionString) {
+    try {
+      const source = `import { connectDatabase, disconnectDatabase } from ${JSON.stringify(
+        pathToFileURL(join(serverRoot, "src", "config", `database.${language}`)).href,
+      )};
+await connectDatabase();
+await disconnectDatabase();
+`;
+      const result = spawnSync(
+        process.execPath,
+        [
+          ...(language === "ts" ? ["--import", "tsx"] : []),
+          "--input-type=module",
+          "-e",
+          source,
+        ],
+        {
+          cwd: serverRoot,
+          env: { ...process.env, DATABASE_URL: connectionString },
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: 10_000,
+        },
+      );
+      if (result.error || result.status !== 0) {
+        const childMessage =
+          result.error?.message ||
+          result.stderr.trim() ||
+          result.stdout.trim() ||
+          "Connection test failed.";
+        const secrets = new Set([connectionString]);
+        const authority = connectionString.match(/^[a-z][a-z\d+.-]*:\/\/[^/?#]*@/i)?.[0];
+        if (authority) {
+          const userInfo = authority.slice(authority.indexOf("://") + 3, -1);
+          const passwordSeparator = userInfo.lastIndexOf(":");
+          if (passwordSeparator !== -1) {
+            const password = userInfo.slice(passwordSeparator + 1);
+            if (password) {
+              secrets.add(password);
+              try {
+                secrets.add(decodeURIComponent(password));
+              } catch (error) {
+                if (!(error instanceof URIError)) throw error;
+              }
+            }
+          }
+        }
+        const redactedMessage = [...secrets].reduce(
+          (message, secret) => (secret ? message.split(secret).join("[redacted]") : message),
+          childMessage,
+        );
+        throw new Error(redactedMessage, { cause: result.error });
+      }
+      await saveConnectionString(connectionString);
+      console.log("Database connection succeeded. DATABASE_URL was saved to the local .env file.");
+      return;
+    } catch (error) {
+      const code = error?.code ? ` (error code: ${error.code})` : "";
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(
+        `Database connection failed${code}: ${message} Check the URL, credentials, network, and database availability.`,
+      );
+      const action = await chooseOption(
+        "What would you like to do?",
+        [
+          { label: "Retry with the same connection string", value: "retry" },
+          { label: "Edit the connection string", value: "edit" },
+          { label: "Skip database connection for now", value: "skip" },
+        ],
+        0,
+        "yellow",
+      );
+      if (action === "skip") {
+        connectionString = "";
+      } else if (action === "edit") {
+        connectionString = await promptForConnectionString();
+      }
+    }
+  }
+
+  await saveConnectionString("");
+  console.log("Skipping database connection. Set DATABASE_URL in .env to connect later.");
 }
 
 await updateIfOutdated();
@@ -2177,9 +2501,10 @@ try {
           "yellow",
         );
   const workspaces = [clientFolder];
+  let backendSetup;
   if (includeServer) {
     await scaffoldBackendStatus(clientRoot);
-    await createBackend(join(root, serverFolder));
+    backendSetup = await createBackend(join(root, serverFolder));
     workspaces.push(serverFolder);
   }
 
@@ -2294,6 +2619,9 @@ try {
           "SERVER_PORT=4000",
           "SERVER_HOST=localhost",
           "SERVER_CORS_ORIGIN=http://localhost:5173,http://127.0.0.1:5173",
+          ...(backendSetup?.database !== "none" && backendSetup?.database !== "custom"
+            ? ["DATABASE_URL="]
+            : []),
           "",
         ]
       : []),
@@ -2353,6 +2681,24 @@ try {
   rootCreated = false;
   process.off("SIGINT", handleCreationSignal);
   process.off("SIGTERM", handleCreationSignal);
+  if (!installFailed && backendSetup) {
+    const handleDatabaseSetupSignal = () => {
+      console.error("\nDatabase setup interrupted. The project was kept.");
+      process.exit(130);
+    };
+    databaseSetupActive = true;
+    process.on("SIGINT", handleDatabaseSetupSignal);
+    process.on("SIGTERM", handleDatabaseSetupSignal);
+    try {
+      await setupDatabaseConnection(join(root, serverFolder), backendSetup);
+    } catch (error) {
+      console.error(`Database setup skipped: ${error.message}. The project was kept.`);
+    } finally {
+      databaseSetupActive = false;
+      process.off("SIGINT", handleDatabaseSetupSignal);
+      process.off("SIGTERM", handleDatabaseSetupSignal);
+    }
+  }
   if (!hasOption("no-git")) {
     const repositoryCheck = spawnSync(
       "git",

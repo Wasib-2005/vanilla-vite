@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile, mkdir, symlink, chmod, readdir, appen
 import { existsSync, statSync, readdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, delimiter } from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveFeature, parseArgs, toggleFeature, FEATURES, ADD_DEPENDENCY_TEMPLATE } from "../scripts/toggle-feature.mjs";
 import {
@@ -26,7 +26,13 @@ import {
   buildLogLayoutFrame,
   buildBannerOutputLines,
 } from "../scripts/dev.mjs";
-import { backendFiles, configureViteEnv, scaffoldReactRouter } from "../bin/create-template.mjs";
+import {
+  backendFiles,
+  databaseSource,
+  updateDatabaseUrlInEnv,
+  configureViteEnv,
+  scaffoldReactRouter,
+} from "../bin/create-template.mjs";
 import { mapSignalExit } from "../scripts/run-app.mjs";
 import {
   detectPackageManager,
@@ -1669,7 +1675,136 @@ export default function crossSpawn(cmd, args, opts) {
   console.log("  Passed: backendFiles correctly defines JSON 404 handlers across Express and Basic Node.");
 }
 
-// 30. Size parser verification (valid, invalid, case-sensitive, units)
+// 30. Database integrations generate connection helpers and backend startup wiring
+{
+  console.log("Test: Database integrations generate connection helpers and backend startup wiring");
+  const expectedImports = {
+    "mongodb-mongoose": 'import mongoose from "mongoose";',
+    mongodb: 'import { MongoClient } from "mongodb";',
+    postgresql: 'import { Pool } from "pg";',
+    mysql: 'import mysql from "mysql2/promise";',
+  };
+  const tempDir = await mkdtemp(join(tmpdir(), "database-source-test-"));
+  try {
+    await writeFile(join(tempDir, "package.json"), JSON.stringify({ type: "module" }));
+    for (const [packageName, source] of [
+      ["mongoose", "export default {};"],
+      ["mongodb", "export class MongoClient {}"],
+      ["pg", "export class Pool {}"],
+    ]) {
+      const packageDir = join(tempDir, "node_modules", packageName);
+      await mkdir(packageDir, { recursive: true });
+      await writeFile(
+        join(packageDir, "package.json"),
+        JSON.stringify({ type: "module", main: "index.js" }),
+      );
+      await writeFile(join(packageDir, "index.js"), source);
+    }
+    const mysqlDir = join(tempDir, "node_modules", "mysql2");
+    await mkdir(mysqlDir, { recursive: true });
+    await writeFile(
+      join(mysqlDir, "package.json"),
+      JSON.stringify({ type: "module", exports: { "./promise": "./promise.js" } }),
+    );
+    await writeFile(join(mysqlDir, "promise.js"), "export default {};");
+
+    for (const language of ["js", "ts"]) {
+      for (const [database, dependencyImport] of Object.entries(expectedImports)) {
+        const source = databaseSource(language, database);
+        assert.ok(
+          source.includes(dependencyImport),
+          `${database} ${language} integration must import its driver`,
+        );
+        assert.ok(
+          source.includes("if (!connectionString?.trim()) return false;"),
+          `${database} ${language} must allow an unset URL`,
+        );
+        assert.ok(
+          source.includes(database === "mongodb-mongoose" || database === "mongodb"
+            ? "export function getDatabase()"
+            : "export function getPool()"),
+          `${database} ${language} integration must export its getter`,
+        );
+        const extension = language === "ts" ? "ts" : "mjs";
+        const sourcePath = join(tempDir, `${database}.${extension}`);
+        await writeFile(sourcePath, source);
+        if (language === "js") {
+          const parsed = spawnSync(process.execPath, ["--check", sourcePath], { encoding: "utf8" });
+          assert.equal(
+            parsed.status,
+            0,
+            `${database} JS generated source did not parse:\n${parsed.stderr}`,
+          );
+        } else if (process.allowedNodeEnvironmentFlags.has("--experimental-strip-types")) {
+          const moduleUrl = JSON.stringify(pathToFileURL(sourcePath).href);
+          const getter = database === "mongodb" || database === "mongodb-mongoose"
+            ? "getDatabase"
+            : "getPool";
+          const parsed = spawnSync(
+            process.execPath,
+            [
+              "--experimental-strip-types",
+              "--input-type=module",
+              "-e",
+              `const generated = await import(${moduleUrl}); if (typeof generated.${getter} !== "function") throw new Error("Missing database getter");`,
+            ],
+            { cwd: tempDir, encoding: "utf8" },
+          );
+          assert.equal(
+            parsed.status,
+            0,
+            `${database} TS generated source did not parse or export its getter:\n${parsed.stderr}`,
+          );
+        }
+      }
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+
+  const savedUrls = [
+    "mongodb://host/db?token=$$",
+    "mongodb://host/db?token=$&",
+    'mongodb://host/db?token="quoted"',
+    "mongodb://host/db?token='quoted'",
+    `mongodb://host/db?token='both"quotes'`,
+    String.raw`mongodb://host/db?token=\path`,
+    "mongodb://host/db?token=value#fragment",
+  ];
+  for (const value of savedUrls) {
+    const saved = updateDatabaseUrlInEnv("OTHER=value\nDATABASE_URL=\n", value);
+    assert.equal(parseEnvContent(saved).DATABASE_URL, value);
+  }
+  assert.throws(
+    () => updateDatabaseUrlInEnv("", "mongodb://host/db\nDATABASE_URL=bad"),
+    /cannot contain newlines/,
+  );
+  assert.throws(
+    () => updateDatabaseUrlInEnv("", "mongodb://host/db?value='\"`"),
+    /unsupported quote characters/,
+  );
+
+  const postgresServer = backendFiles("ts", "express", "postgresql").server;
+  assert.ok(
+    postgresServer.includes(
+      'import { connectDatabase, disconnectDatabase } from "./config/database.ts";',
+    ),
+  );
+  assert.ok(
+    postgresServer.includes(
+      'logger.warn("DATABASE_URL is not set; starting without a database connection.")',
+    ),
+  );
+  assert.ok(postgresServer.includes("await disconnectDatabase();"));
+  assert.ok(databaseSource("ts", "mysql").includes("mysql.createPool({ uri: connectionString"));
+  assert.ok(databaseSource("js", "postgresql").includes('nextPool.query("SELECT 1")'));
+  assert.ok(databaseSource("js", "postgresql").includes('nextPool.on("error"'));
+  assert.ok(databaseSource("js", "mongodb").includes("await nextClient.close();"));
+  assert.ok(databaseSource("js", "mysql").includes("await nextPool.end();"));
+  console.log("  Passed: supported database drivers are wired into backend startup.");
+}
+
+// 31. Size parser verification (valid, invalid, case-sensitive, units)
 {
   console.log("Test: Size parser (valid and invalid cases, case-sensitivity)");
   assert.equal(parseLogSize("1KB"), 1024);

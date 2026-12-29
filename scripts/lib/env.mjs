@@ -38,7 +38,7 @@ export function parseEnvContent(content) {
     if (!key) continue;
     let val = trimmed.slice(eqIdx + 1).trim();
     const firstChar = val[0];
-    if (firstChar === '"' || firstChar === "'") {
+    if (firstChar === '"' || firstChar === "'" || firstChar === "`") {
       let endIdx = -1;
       for (let i = 1; i < val.length; i += 1) {
         if (firstChar === '"' && val[i] === "\\") {
