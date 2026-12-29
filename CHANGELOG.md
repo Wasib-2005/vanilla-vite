@@ -2,6 +2,10 @@
 
 ## 1.2.81 - 2026-12-29
 
+- Added environment-aware database connection logs: development identifies the selected database driver, while production logs only that the database connected.
+
+## 1.2.8 - 2026-12-29
+
 - Added optional MongoDB, PostgreSQL, and MySQL backend integrations with connection-string testing and retry/edit/skip setup.
 - Hardened database setup so interruptions or setup errors preserve the generated project, and safely save supported connection strings without exposing credentials.
 - Added generated database getters and verified connection cleanup for failed startup checks.
